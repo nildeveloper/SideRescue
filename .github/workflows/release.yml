@@ -1,0 +1,122 @@
+name: Build SideRescue
+
+"on":
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: siderescue-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: '1.99.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ARM64 Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must match Cargo.toml (v$version)"
+            exit 1
+          fi
+
+      - name: Set up Rust and ARM64 target
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --target aarch64-unknown-linux-musl
+          rustc --version
+
+      - name: Set up Zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig-env"
+          "$RUNNER_TEMP/zig-env/bin/python" -m pip install --only-binary=:all: ziglang==0.15.2
+          zig_dir="$("$RUNNER_TEMP/zig-env/bin/python" -c 'import pathlib, ziglang; print(pathlib.Path(ziglang.__file__).resolve().parent)')"
+          test -x "$zig_dir/zig"
+          "$zig_dir/zig" version
+          echo "$zig_dir" >> "$GITHUB_PATH"
+
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --version 0.24.1 --locked
+
+      - name: Validate source
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          node --check web/app.js
+          node --test web/app.test.cjs
+          sh -n install.sh
+          sh -n scripts/build.sh
+          sh -n scripts/release.sh
+
+      - name: Build release assets
+        run: |
+          sh scripts/release.sh
+          cd dist
+          test -s siderescue-linux-arm64.tar.gz
+          test -s siderescue-source.tar.gz
+          test -s siderescue-test.zip
+          test -s SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: siderescue-arm64
+          path: |
+            dist/siderescue-linux-arm64.tar.gz
+            dist/siderescue-source.tar.gz
+            dist/SHA256SUMS
+            dist/siderescue-test.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: siderescue-arm64
+          path: dist
+
+      - name: Verify assets
+        working-directory: dist
+        run: |
+          test -s siderescue-linux-arm64.tar.gz
+          test -s siderescue-source.tar.gz
+          test -s SHA256SUMS
+          sha256sum --strict -c SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/siderescue-linux-arm64.tar.gz \
+            dist/siderescue-source.tar.gz \
+            dist/SHA256SUMS \
+            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

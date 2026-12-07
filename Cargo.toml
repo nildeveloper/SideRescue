@@ -1,0 +1,42 @@
+[package]
+name = "siderescue"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = ["ring", "tcp", "afc"] }
+isideload = { path = "vendor/isideload", version = "=0.6.0", default-features = false, features = ["tokio-mt"] }
+plist = "1.8"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "io-util", "sync", "fs"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rootcause = "0.13"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+reqwest-middleware = "0.5.2"
+http = "1"
+async-trait = "0.1"
+zeroize = "1"
+rsa = "0.9.10"
+x509-cert = "0.2.5"
+p12-keystore = { package = "isideload-p12-keystore", version = "=0.3.0-rc4" }
+
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+# Prefer execution speed over minimum binary size on the interpreted host.
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,55 @@
+# Build products and downloaded development tools
+target/
+/dist/
+*.o
+/-
+*.zip
+*.tar
+*.tar.gz
+*.tar.xz
+*.tgz
+
+# Local runtime state and credentials
+.siderescue/
+.local/
+browser-access.json
+session/
+anisette-*/
+signing-*/
+work-*/
+.tmp-*
+.env
+.env.*
+!.env.example
+!.env.sample
+*.mobiledevicepairing
+*.mobiledevicepairing.plist
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.pfx
+*.p8
+*.pkcs8
+*.pkcs12
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+*.ipa
+pairing*.plist
+# Required public Apple trust anchors (not private keys)
+!/vendor/isideload/src/assets/apple_root.cer
+!/vendor/isideload/src/assets/AppleWWDRCAG3.cer
+
+# IDE / OS / diagnostics
+.idea/
+.vscode/
+.DS_Store
+*.log
+*.swp
+*.tmp
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/

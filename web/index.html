@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#f4f6fa">
+<title>SideRescue</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+<header><div><span class="eyebrow">LOCAL SIGNING MANAGER</span><h1>SideRescue</h1></div><button type="button" id="connection" class="pill" title="检查本地服务连接" aria-label="检查本地服务连接">连接中</button></header>
+<section class="hero">
+<div class="split"><span>设备连接</span><span id="version">—</span></div>
+<h2 id="device-name">等待连接</h2>
+<p id="device-detail">LocalDevVPN · Lockdown</p>
+<div class="metrics"><div><span>自签应用</span><strong id="app-count">—</strong></div><div><span>可刷新</span><strong id="refresh-count">—</strong></div></div>
+</section>
+<section id="unlock" class="panel" hidden><h2>连接本地会话</h2><p class="hint">首次连接请输入终端显示的会话密钥。</p><form id="unlock-form"><input id="token" type="password" autocomplete="off" placeholder="会话密钥" required><label class="check-row"><input id="remember-browser" type="checkbox"><span>记住此浏览器（30 天）<small>仅在自己信任的设备上启用</small></span></label><button class="primary">连接</button></form><p id="unlock-feedback" class="hint" role="status" aria-live="polite"></p></section>
+<div id="workspace" hidden>
+<div class="notice" id="notice"><span id="busy-dot" aria-hidden="true"></span><div class="notice-copy" role="status" aria-live="polite" aria-atomic="true"><strong id="notice-title">就绪</strong><span id="message">请选择操作。</span></div><button class="plain" id="notice-next" hidden>查看</button></div>
+<section id="apps-panel" class="tab-panel">
+<div class="section-heading"><h2>我的应用</h2><button class="plain action" id="inventory">刷新列表</button></div>
+<p class="hint tip info" id="app-hint">仅显示已安装且匹配开发描述文件的应用。</p>
+<div id="setup-guide" class="panel" hidden><strong id="setup-title">先连接设备</strong><p id="setup-detail" class="hint"></p><button id="setup-action" class="secondary">前往设置</button></div>
+
+<button class="primary action" id="prepare">全部刷新</button>
+<section class="panel" id="refresh-report" hidden role="status" aria-live="polite"><h3 id="refresh-title"></h3><p class="hint" id="refresh-names"></p><p id="refresh-message"></p><progress id="refresh-progress" max="1" value="0"></progress><p class="hint" id="refresh-count-detail"></p><div id="refresh-result-list"></div></section>
+<div id="app-list" class="app-list"></div>
+<div class="section-heading"><h2>安装 IPA</h2></div>
+<section class="panel">
+<label class="file-label">选择原始 IPA<input id="ipa-file" type="file" accept=".ipa"></label>
+<p id="ipa-file-status" class="file-status" role="status" aria-live="polite">选择 .ipa 文件（最大 128 MiB）。</p>
+<button class="secondary action" id="upload-ipa">导入文件</button>
+<div id="ipa-info" class="details">尚未导入 IPA</div>
+<label>预期签名 Bundle ID<input id="expected-id" type="text" placeholder="原始 Bundle ID.TeamID" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+<p class="hint tip warn">签名可能注册设备、申请证书、App IDs 和 App Group。不会自动吊销证书；不兼容的覆盖安装会停止。</p>
+<details class="session-settings"><summary>自签工具兼容选项</summary><label class="check-row"><input id="embed-private-key" type="checkbox"><span>信任此 IPA，并将含签名私钥的加密 P12 写入 App</span></label></details>
+<button class="primary action" id="sign">签名 IPA</button>
+</section>
+<section id="signed" class="panel confirmation" hidden><h3>已签名 · 等待安装</h3><div id="signed-info"></div><p id="install-hint" class="hint tip warn" hidden></p><button class="primary action" id="install">确认安装到设备</button><button class="secondary action" id="discard">丢弃签名产物</button></section>
+</section>
+<section id="certs-panel" class="tab-panel" hidden>
+<div class="section-heading"><h2>开发证书</h2><button id="portal" class="plain action">刷新</button></div>
+<p class="hint" id="cert-hint">仅显示当前开发者团队的有效证书。</p>
+<div class="panel list" id="cert-list"></div>
+<details class="panel"><summary>历史证书</summary><div id="cert-history"></div></details>
+<h2>证书备份</h2>
+<section class="panel">
+<p id="p12-status" class="hint tip info">仅导入当前开发者团队中有效的 RSA 签名证书；不替换不同的本地私钥。</p>
+<label>选择 P12<input type="file" id="p12-file" accept=".p12,.pfx"></label>
+<p id="p12-file-status" class="file-status" role="status" aria-live="polite">选择 .p12 / .pfx 文件（最大 1 MiB）。</p>
+<button id="upload-p12" class="secondary action">暂存 P12</button>
+<label>导入密码<input id="p12-password" type="password" autocomplete="off"></label>
+<button id="import-p12" class="primary action">确认导入</button>
+<label>导出密码（至少 8 字符）<input id="export-password" type="password" autocomplete="new-password"></label>
+<button id="export-p12" class="secondary action">生成加密 P12</button>
+<button id="download-p12" class="primary action" hidden>下载证书备份</button>
+</section>
+<details class="panel"><summary>App IDs <span id="quota" class="muted">—</span></summary><div id="id-list"></div></details>
+<details class="panel"><summary>描述文件诊断 <span id="profile-count" class="muted">—</span></summary><p class="hint tip info" id="profile-hint">只读历史清单，不等同于已安装 App 的实际签名状态。</p><div id="profile-list"></div></details>
+</section>
+<section id="settings-panel" class="tab-panel" hidden>
+<h2>Apple 账户</h2>
+<section class="panel">
+<div id="login-box">
+<div id="restore-box" hidden><p class="hint tip good">已保存本地加密会话</p><form id="restore-form"><label>本地解锁密码<input id="restore-passphrase" type="password" autocomplete="current-password" minlength="12" maxlength="256" required></label><button class="primary action">恢复登录</button></form><p class="hint">Apple 会话失效时，请使用下方账号重新登录。</p></div>
+<form id="login-form">
+<label>Apple ID<input id="email" type="email" required autocomplete="username" autocapitalize="off"></label>
+<label>密码<input id="password" type="password" required autocomplete="current-password"></label>
+<label>Anisette<select id="anisette" required><option value="">正在获取内置服务器列表…</option></select></label>
+<p class="hint tip info">支持内置 HTTPS V3 Anisette 服务。密码和验证码不保存；登录后可选择加密保存开发者会话。</p>
+<button class="primary action">登录 Apple ID</button>
+</form>
+</div>
+<div id="account-box" hidden><p class="hint tip good">已登录 Apple ID</p><label>开发者团队<select id="team"></select></label><button class="secondary action" id="select-team">选择团队</button>
+<details class="session-settings"><summary>记住登录会话</summary><p id="session-hint" class="hint"></p><form id="save-session-form"><label>独立本地解锁密码（至少 12 字符）<input id="save-passphrase" type="password" minlength="12" maxlength="256" autocomplete="new-password" required></label><button class="secondary action">加密保存当前会话</button></form><p class="hint">仅保存开发者 Token、账号、服务与团队，不保存 Apple ID 密码。重启时使用此密码解锁；切换团队后可重新保存。</p></details>
+<button class="secondary action" id="logout">退出登录</button></div>
+<button class="plain action" id="forget-session" hidden>删除已保存会话</button>
+</section>
+<h2>设备配对</h2>
+<section class="panel" id="pairing-panel"><div class="pairing-heading"><strong id="pairing-status">尚未导入配对文件</strong><span id="pairing-indicator" class="pill">待配置</span></div><p id="pairing-detail" class="hint">选择自己的传统 Lockdown 配对文件。</p><label class="file-label">选择配对文件<input type="file" id="pairing-file" accept=".plist,.mobiledevicepairing"></label><p id="pairing-file-status" class="file-status" role="status" aria-live="polite">支持 .plist / .mobiledevicepairing（最大 1 MiB）。</p><button class="primary action" id="upload-pairing">导入配对文件</button><button class="secondary action" id="check-pairing" hidden>连接并读取应用</button><p class="hint">导入只校验文件和密钥格式，不代表设备已连接。连接时请开启 LocalDevVPN，并保持 iPhone 解锁。不要分享配对文件。</p></section>
+<h2>本地连接</h2><section class="panel"><div class="row"><span>浏览器信任</span><span id="browser-trust-status" class="value">—</span></div><button id="browser-trust-action" class="secondary action">记住此浏览器（30 天）</button><p class="hint">独立于 Apple 登录。信任后可从 Ports 自动连接。</p></section>
+<h2>关于</h2><section class="panel"><div class="row"><span>版本</span><span id="about-version">—</span></div><div class="row"><span>运行时间（上次同步）</span><span id="uptime">—</span></div><div class="row"><span>运行方式</span><span>Pocket Distro · ARM64</span></div><p class="hint tip warn">应用有效期来自描述文件候选；实际续签须在原有效期后验证。</p></section>
+</section>
+</div>
+<footer>设备通信经 LocalDevVPN；所有操作均在本机执行。请在 Pocket Distro 内置浏览器操作；离开宿主可能导致 iOS 暂停任务。</footer>
+</main>
+<nav id="nav" hidden aria-label="页面导航"><button data-tab="apps" class="active"><span>▦</span>应用</button><button data-tab="certs"><span>◇</span>证书</button><button data-tab="settings"><span>⚙</span>设置</button></nav>
+<div id="otp-modal" class="overlay" hidden><section class="sheet" role="dialog" aria-modal="true" aria-labelledby="otp-title"><div class="handle"></div><h2 id="otp-title">Apple 双重认证</h2><p id="otp-hint">输入受信任设备或短信收到的验证码。</p><p id="otp-feedback" class="file-status" role="status" aria-live="polite" hidden></p><form id="otp-form"><label>验证码<input id="otp-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label><button class="primary">验证</button></form><label>受信任号码<select id="otp-number"></select></label><button class="secondary" id="otp-sms">发送短信</button><button class="secondary" id="otp-devices">发送到受信任设备</button><button class="secondary" id="otp-resend">重新发送</button><button class="plain" id="otp-cancel">取消登录</button></section></div>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><h2 id="confirm-title">确认操作</h2><p id="confirm-message"></p><button type="button" class="primary" id="confirm-accept">确认</button><button type="button" class="secondary" id="confirm-cancel" autofocus>取消</button></dialog>
+</body>
+</html>
