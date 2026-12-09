@@ -10,6 +10,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Share the already-supported local listening socket between Web and CLI.
+/// It is released by the OS even if a shortcut is terminated.
+pub const LOCAL_ENDPOINT: &str = "127.0.0.1:8765";
+
+pub async fn reserve_instance() -> Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(LOCAL_ENDPOINT)
+        .await
+        .map_err(|e| {
+            format!("无法取得 SideRescue 本地运行锁（请停止其他 Web/CLI 实例）：{e}").into()
+        })
+}
+
 pub fn random_id() -> Result<String> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()

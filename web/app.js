@@ -10,7 +10,7 @@ let state=null, rendered={}, pending=false, online=false, pollPromise=null, poll
 let countdownTimer=null;
 let unchangedPolls=0,lastProgress='',rememberRequested=false;
 let operation=null, clientFeedback=null, otpPending=false;
-const labels={pairing:'导入配对文件',certificate:'暂存证书',ipa:'导入 IPA',login:'Apple 登录',logout:'退出登录',save_session:'保存会话',restore_session:'恢复登录',forget_session:'删除会话',select_team:'选择团队',portal:'刷新开发者资料',inventory:'读取设备',refresh:'刷新应用',sign:'签名 IPA',install:'安装应用',import_certificate:'导入证书',export_certificate:'生成证书备份',discard_signed:'丢弃签名产物'};
+const labels={pairing:'导入配对文件',certificate:'暂存证书',ipa:'导入 IPA',login:'Apple 登录',logout:'退出登录',restore_session:'恢复登录',migrate_session:'迁移旧会话',select_team:'选择团队',portal:'刷新开发者资料',inventory:'读取设备',refresh:'刷新应用',sign:'签名 IPA',install:'安装应用',import_certificate:'导入证书',export_certificate:'生成证书备份',discard_signed:'丢弃签名产物'};
 const uploads={
  pairing:{input:'pairing-file',button:'upload-pairing',limit:1024*1024,hint:'支持 .plist / .mobiledevicepairing（最大 1 MiB）。'},
  certificate:{input:'p12-file',button:'upload-p12',limit:1024*1024,hint:'选择 .p12 / .pfx 文件（最大 1 MiB）。'},
@@ -314,8 +314,7 @@ function render(s){
  setText('p12-status',s.p12_import_ready?'P12 已暂存，输入密码后导入。':'仅导入当前团队有效 RSA 签名证书，不覆盖不同的本地私钥。');
  show('download-p12',!!s.p12_export_id);
  show('login-box',!s.logged_in);show('account-box',s.logged_in);
- show('restore-box',!s.logged_in&&s.cached_session);show('forget-session',s.cached_session);
- setText('session-hint',s.cached_session?'本地加密会话已保存':'尚未保存会话');
+ show('restore-box',!s.logged_in&&s.session==='saved');show('migration-box',!s.logged_in&&s.session==='legacy');show('clear-session',!s.logged_in&&s.session!=='missing');
  changed('teams',[s.teams,s.selected_team],()=>{const sel=el('team');sel.replaceChildren();for(const t of s.teams){const o=document.createElement('option');o.value=t.id;o.textContent=t.name+' · '+t.kind+' ('+t.id+')';sel.append(o);}if(s.selected_team)sel.value=s.selected_team;});
  changed('ipa',[s.ipa,s.selected_team],()=>{setText('ipa-info',s.ipa?s.ipa.name+' · '+s.ipa.bundle_id+' · '+s.ipa.extensions+' 个扩展':'尚未导入 IPA');el('expected-id').value=s.ipa&&s.selected_team?s.ipa.bundle_id+'.'+s.selected_team:'';el('embed-private-key').checked=false;});
  show('signed',!!s.signed);changed('signed',s.signed,()=>{const l=el('signed-info');l.replaceChildren();if(s.signed){l.append(row(s.signed.bundle_id,'签名描述文件 '+s.signed.profiles.length));for(const p of s.signed.profiles)l.append(row(p.bundle_id,'有效期',date(p.expiration)));}});
@@ -471,9 +470,9 @@ el('download-p12').onclick=async()=>{
  }catch(e){error(e.message);}finally{pending=false;updateButtons();renderFeedback();await tick(true);}
 };
 el('prepare').onclick=()=>refreshApps(refreshIds());
-el('restore-form').onsubmit=e=>{e.preventDefault();const passphrase=el('restore-passphrase').value;el('restore-passphrase').value='';act({action:'restore_session',passphrase});};
-el('save-session-form').onsubmit=e=>{e.preventDefault();const passphrase=el('save-passphrase').value;el('save-passphrase').value='';act({action:'save_session',passphrase});};
-el('forget-session').onclick=async()=>{if(await confirmAction('删除登录会话','下次启动时需要重新登录。','删除'))act({action:'forget_session'});};
+el('retry-session').onclick=()=>act({action:'restore_session'});
+el('migrate-form').onsubmit=e=>{e.preventDefault();const passphrase=el('migration-passphrase').value;el('migration-passphrase').value='';act({action:'migrate_session',passphrase});};
+el('clear-session').onclick=async()=>{if(await confirmAction('清除本地会话','下次启动时需要重新登录。','清除'))act({action:'logout'});};
 el('sign').onclick=async()=>{
  const id=el('expected-id').value.trim(),embed_private_key=el('embed-private-key').checked;
  if(!id){error('请先填写预期签名 Bundle ID。','sign');return;}

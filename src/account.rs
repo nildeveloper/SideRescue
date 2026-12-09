@@ -1,4 +1,4 @@
-//! Apple authentication and developer API; optional encrypted scoped-session cache.
+//! Apple authentication and developer API; persisted scoped developer session.
 use crate::{
     Result, profiles,
     session_cache::{self, SessionData},
@@ -314,7 +314,7 @@ impl Account {
         .build();
         Ok(apple)
     }
-    pub fn save_session(&self, ws: &Workspace, passphrase: &str) -> Result<()> {
+    pub fn save_session(&self, ws: &Workspace) -> Result<()> {
         let (token, adsid) = self.dev.session_parts();
         let data = SessionData {
             email: self.email.clone(),
@@ -325,11 +325,14 @@ impl Account {
             duration: token.duration,
             expiry: token.expiry,
         };
-        session_cache::save(ws, &data, passphrase)
+        session_cache::save(ws, &data)
     }
-    pub async fn restore_session(ws: &Workspace, passphrase: Zeroizing<String>) -> Result<Self> {
-        let mut data = session_cache::load(ws, &passphrase)?;
-        drop(passphrase);
+    pub async fn restore_session(
+        ws: &Workspace,
+        mut data: SessionData,
+        load_ms: u128,
+        mut progress: impl FnMut(String),
+    ) -> Result<Self> {
         if data.email.len() > 254
             || !data.email.contains('@')
             || data.email.chars().any(char::is_control)
@@ -337,9 +340,12 @@ impl Account {
             || data.adsid.is_empty()
             || !supported_anisette(&data.server)
         {
-            return Err("已保存的会话信息无效".into());
+            return Err("已保存的会话信息无效，请重新登录".into());
         }
+        progress(format!("本地会话已读取（{load_ms} ms），正在连接 Apple…"));
+        let init = std::time::Instant::now();
         let apple = Self::build_apple(ws, &data.email, &data.server).await?;
+        let init_ms = init.elapsed().as_millis();
         let mut dev = DeveloperSession::new(
             AppToken {
                 token: std::mem::take(&mut data.token),
@@ -350,18 +356,30 @@ impl Account {
             apple.grandslam_client.clone(),
             apple.anisette_generator.clone(),
         );
-        // Never treat a locally decrypted token as proof of a valid login.
-        let teams = dev.list_teams().await.map_err(
-            |_| "Apple 会话恢复失败；可能已过期，也可能是网络问题。请重新登录或稍后重试",
-        )?;
+        // The locally stored token is not proof of a valid login.
+        progress(format!("Apple 客户端已就绪（{init_ms} ms），正在验证会话…"));
+        let validate = std::time::Instant::now();
+        let teams = tokio::time::timeout(Duration::from_secs(90), dev.list_teams())
+            .await
+            .map_err(|_| "Apple 会话验证超时；已保留会话，可重试")?
+            .map_err(|e| safe_error("Apple 会话验证（已保留缓存；失效时请重新登录）", e))?;
+        eprintln!(
+            "[session] load={}ms init={}ms validate={}ms",
+            load_ms,
+            init_ms,
+            validate.elapsed().as_millis()
+        );
         if teams.is_empty() {
             return Err("Apple 未返回开发者团队".into());
         }
-        let selected = data
-            .team
-            .clone()
-            .filter(|id| teams.iter().any(|t| &t.team_id == id))
-            .or_else(|| (teams.len() == 1).then(|| teams[0].team_id.clone()));
+        // Never silently change the saved team if it no longer exists.
+        let selected = match data.team.as_ref() {
+            Some(id) => teams
+                .iter()
+                .find(|t| &t.team_id == id)
+                .map(|t| t.team_id.clone()),
+            None => None,
+        };
         Ok(Self {
             dev,
             teams,

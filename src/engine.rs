@@ -9,7 +9,9 @@ use crate::{
     session_cache,
     storage::{self, Scratch, Workspace},
 };
-use isideload::auth::apple_account::TwoFactorCallbackResponse;
+use isideload::{
+    auth::apple_account::TwoFactorCallbackResponse, util::storage::SideloadingStorage,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -66,7 +68,7 @@ pub struct View {
     pub profiles: Vec<Profile>,
     pub profile_parse_failures: usize,
     pub logged_in: bool,
-    pub cached_session: bool,
+    pub session: session_cache::CacheState,
     pub teams: Vec<Team>,
     pub selected_team: Option<String>,
     pub portal: Option<PortalView>,
@@ -138,13 +140,10 @@ pub enum Action {
         server: String,
     },
     Logout,
-    SaveSession {
+    RestoreSession,
+    MigrateSession {
         passphrase: String,
     },
-    RestoreSession {
-        passphrase: String,
-    },
-    ForgetSession,
     SelectTeam {
         team: String,
     },
@@ -191,9 +190,8 @@ impl Command {
             Self::Action(a) => match a {
                 Action::Login { .. } => "login",
                 Action::Logout => "logout",
-                Action::SaveSession { .. } => "save_session",
-                Action::RestoreSession { .. } => "restore_session",
-                Action::ForgetSession => "forget_session",
+                Action::RestoreSession => "restore_session",
+                Action::MigrateSession { .. } => "migrate_session",
                 Action::SelectTeam { .. } => "select_team",
                 Action::Portal => "portal",
                 Action::Inventory => "inventory",
@@ -225,47 +223,34 @@ pub struct EngineHandle {
 }
 impl EngineHandle {
     pub fn start(ws: Workspace) -> Result<Self> {
-        let view = Arc::new(Mutex::new(View {
-            instance_id: storage::random_id()?,
-            paired: ws.pairing.is_file(),
-            cached_session: session_cache::exists(&ws).unwrap_or(false),
-            p12_import_ready: ws.p12.is_file(),
-            ipa: ipa::inspect(&ws.ipa).ok(),
-            message: "就绪".into(),
-            ..Default::default()
-        }));
-        let otp = Arc::new(Mutex::new(None));
-        let export: ExportSlot = Arc::new(Mutex::new(None));
-        let export_worker = export.clone();
+        let mut engine = Engine::new(ws)?;
+        lock(&engine.state).ipa = ipa::inspect(&engine.ws.ipa).ok();
+        let view = engine.state.clone();
+        let otp = engine.otp.clone();
+        let export = engine.export.clone();
+        let auto_restore = lock(&view).session == session_cache::CacheState::Saved;
+        if auto_restore {
+            let mut s = lock(&view);
+            s.busy = true;
+            s.task_id = 1;
+            s.task_kind = Some("restore_session");
+            s.message = "正在恢复登录…".into();
+        }
         let (tx, rx) = mpsc::sync_channel(1);
-        let state = view.clone();
-        let challenge = otp.clone();
-        // The mobile host interprets ARM64 threads rather than executing them
-        // in parallel. Keep async I/O on this single engine thread.
+        // Keep all account and device operations on one engine thread.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         std::thread::Builder::new()
             .name("siderescue-engine".into())
             .spawn(move || {
-                let mut engine = Engine {
-                    ws,
-                    state,
-                    export: export_worker,
-                    otp: challenge,
-                    account: None,
-                    signed: None,
-                };
+                if auto_restore {
+                    let result = rt.block_on(engine.run(Command::Action(Action::RestoreSession)));
+                    engine.complete(result);
+                }
                 while let Ok(command) = rx.recv() {
                     let result = rt.block_on(engine.run(command));
-                    *lock(&engine.otp) = None;
-                    let mut s = lock(&engine.state);
-                    s.busy = false;
-                    s.otp = None;
-                    if let Err(e) = result {
-                        s.error = true;
-                        s.message = e.to_string();
-                    }
+                    engine.complete(result);
                 }
             })?;
         Ok(Self {
@@ -353,6 +338,140 @@ impl Signed {
         ))
     }
 }
+// Only fingerprints are persisted before device writes, never session tokens
+// or profile bodies. Interrupted shortcuts must reconcile before writing again.
+const PENDING_REFRESH: &str = "pending-profile-refresh";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingRefresh {
+    device: String,
+    profiles: Vec<String>,
+}
+
+impl PendingRefresh {
+    fn read(ws: &Workspace) -> Result<Option<Self>> {
+        ws.account_storage("refresh")?
+            .retrieve_data(PENDING_REFRESH)
+            .map_err(|_| "无法读取待核对的续签记录")?
+            .map(|bytes| {
+                serde_json::from_slice::<Self>(&bytes).map_err(|_| "待核对的续签记录已损坏".into())
+            })
+            .transpose()
+    }
+
+    fn begin(ws: &Workspace, udid: &str, fresh: &[Vec<u8>]) -> Result<()> {
+        let pending = Self {
+            device: profiles::fingerprint(udid.as_bytes()),
+            profiles: fresh.iter().map(|raw| profiles::fingerprint(raw)).collect(),
+        };
+        ws.account_storage("refresh")?
+            .store_data(PENDING_REFRESH, &serde_json::to_vec(&pending)?)
+            .map_err(|_| "无法记录续签事务；未写入设备".into())
+    }
+
+    fn clear(ws: &Workspace) -> Result<()> {
+        ws.account_storage("refresh")?
+            .delete(PENDING_REFRESH)
+            .map_err(|_| "无法清除待核对的续签记录".into())
+    }
+
+    fn finish_readback(&self, ws: &Workspace, udid: &str, raw: &[Vec<u8>]) -> Result<String> {
+        if self.device != profiles::fingerprint(udid.as_bytes()) {
+            return Err("上次续签属于另一台设备；请使用原配对文件读回核对".into());
+        }
+        let observed: BTreeSet<_> = raw.iter().map(|p| profiles::fingerprint(p)).collect();
+        let total = self.profiles.len();
+        let verified = self
+            .profiles
+            .iter()
+            .filter(|p| observed.contains(*p))
+            .count();
+        if total == 0 || verified != total {
+            return Err(format!(
+                "上次续签未全部确认（{verified}/{total}）；已保留待核对记录，本次未重新安装。"
+            )
+            .into());
+        }
+        Self::clear(ws)?;
+        Ok(format!(
+            "上次续签读回 {verified}/{total} 份新描述文件；本次未重复安装。请核对应用有效期。"
+        ))
+    }
+}
+
+#[derive(Default)]
+pub struct RefreshOptions {
+    pub all: bool,
+    pub app_ids: Vec<String>,
+}
+
+fn cli_selection(
+    view: &View,
+    team: &str,
+    options: &RefreshOptions,
+    now: SystemTime,
+) -> Result<Vec<String>> {
+    if !view.inventory_complete || view.profile_parse_failures != 0 {
+        return Err("设备清单未完整读取，拒绝续签".into());
+    }
+    if !options.app_ids.is_empty() {
+        managed::select(&view.managed_apps, &options.app_ids, team)?;
+        return Ok(options.app_ids.clone());
+    }
+    let deadline = now + Duration::from_secs(48 * 3600);
+    let mut ids = Vec::new();
+    for app in view.managed_apps.iter().filter(|a| a.team == team) {
+        let expiry = SystemTime::from(plist::Date::from_xml_format(&app.expiration)?);
+        if options.all || expiry <= deadline {
+            ids.push(app.id.clone());
+        }
+    }
+    Ok(ids)
+}
+
+/// The CLI is a thin adapter over the same account, inventory and refresh engine.
+pub async fn refresh_cli(root: PathBuf, options: RefreshOptions) -> Result<()> {
+    let _instance = storage::reserve_instance().await?;
+    let mut engine = Engine::new(Workspace::open(root)?)?;
+    if PendingRefresh::read(&engine.ws)?.is_some() {
+        engine.inventory().await?;
+        let s = lock(&engine.state);
+        if !s.inventory_complete || s.profile_parse_failures != 0 {
+            return Err("上次续签待核对；设备清单读取不完整，未重试".into());
+        }
+        println!("RESULT: READBACK_ONLY\n{}", s.message);
+        return Ok(());
+    }
+    // Read the saved scope and device first. Most scheduled runs need no Apple
+    // network request at all; a due candidate still requires online validation.
+    let start = Instant::now();
+    let data = session_cache::load(&engine.ws, None)?;
+    let load_ms = start.elapsed().as_millis();
+    let team = data.team.clone().ok_or("请先在 Web 选择开发者团队")?;
+    engine.inventory().await?;
+    let ids = cli_selection(&lock(&engine.state), &team, &options, SystemTime::now())?;
+    if ids.is_empty() {
+        println!("RESULT: NO_REFRESH_NEEDED\n当前已保存团队没有需要续签的应用");
+        return Ok(());
+    }
+    engine.restore_data(data, load_ms).await?;
+    let components = managed::select(&lock(&engine.state).managed_apps, &ids, &team)?.1;
+    engine.refresh(ids, team, components, true).await?;
+    let s = lock(&engine.state);
+    let report = s.refresh_report.as_ref().ok_or("续签结果缺失")?;
+    if report.verified_ids.len() != report.total || !s.inventory_complete {
+        return Err("描述文件写入已返回，请打开 Web 读回清单核对结果".into());
+    }
+    println!(
+        "RESULT: REFRESH_OK\n{} 个应用，{}/{} 份描述文件已读回核对。实际 App 续签仍待验证。",
+        report.app_ids.len(),
+        report.verified_ids.len(),
+        report.total
+    );
+    Ok(())
+}
+
 struct Engine {
     ws: Workspace,
     state: Shared,
@@ -362,6 +481,87 @@ struct Engine {
     signed: Option<Signed>,
 }
 impl Engine {
+    fn new(ws: Workspace) -> Result<Self> {
+        let session = session_cache::status(&ws);
+        let state = Arc::new(Mutex::new(View {
+            instance_id: storage::random_id()?,
+            paired: ws.pairing.is_file(),
+            session,
+            p12_import_ready: ws.p12.is_file(),
+            ipa: None,
+            message: match session {
+                session_cache::CacheState::Legacy => "旧加密会话需要一次性迁移",
+                session_cache::CacheState::Invalid => "本地会话异常，请重新登录",
+                _ => "就绪",
+            }
+            .into(),
+            ..Default::default()
+        }));
+        Ok(Self {
+            ws,
+            state,
+            otp: Arc::new(Mutex::new(None)),
+            export: Arc::new(Mutex::new(None)),
+            account: None,
+            signed: None,
+        })
+    }
+
+    fn complete(&self, result: Result<()>) {
+        *lock(&self.otp) = None;
+        let mut s = lock(&self.state);
+        s.busy = false;
+        s.otp = None;
+        if let Err(e) = result {
+            s.error = true;
+            s.message = e.to_string();
+        }
+    }
+
+    fn remember_account(&mut self, account: Account, message: &str) -> Result<()> {
+        // Replace the old session only after Apple has validated the new one.
+        account.save_session(&self.ws)?;
+        {
+            let mut s = lock(&self.state);
+            s.logged_in = true;
+            s.session = session_cache::CacheState::Saved;
+            s.teams = account.teams.iter().map(Team::from).collect();
+            s.selected_team = account.selected.clone();
+            s.message = message.into();
+        }
+        self.account = Some(account);
+        Ok(())
+    }
+
+    async fn restore(&mut self, migration_password: Option<Zeroizing<String>>) -> Result<()> {
+        if self.account.is_some() {
+            return Err("当前已登录".into());
+        }
+        self.invalidate();
+        self.message(if migration_password.is_some() {
+            "正在解密旧会话…"
+        } else {
+            "正在读取本地会话…"
+        });
+        let start = Instant::now();
+        let data =
+            session_cache::load(&self.ws, migration_password.as_deref().map(String::as_str))?;
+        drop(migration_password);
+        self.restore_data(data, start.elapsed().as_millis()).await
+    }
+
+    async fn restore_data(
+        &mut self,
+        data: session_cache::SessionData,
+        load_ms: u128,
+    ) -> Result<()> {
+        let state = self.state.clone();
+        let account = Account::restore_session(&self.ws, data, load_ms, move |message| {
+            lock(&state).message = message;
+        })
+        .await?;
+        self.remember_account(account, "已恢复登录，重启时自动验证会话")
+    }
     fn message(&self, msg: impl Into<String>) {
         lock(&self.state).message = msg.into();
     }
@@ -419,65 +619,34 @@ impl Engine {
                     server,
                 } => self.login(email, Zeroizing::new(password), server).await?,
                 Action::Logout => {
+                    session_cache::clear(&self.ws)?;
                     self.account = None;
                     self.invalidate();
-                    let cleared = session_cache::clear(&self.ws);
                     let mut s = lock(&self.state);
                     s.logged_in = false;
-                    if cleared.is_ok() {
-                        s.cached_session = false;
-                    }
+                    s.session = session_cache::CacheState::Missing;
                     s.teams.clear();
                     s.selected_team = None;
                     s.portal = None;
-                    s.message = "已退出账号并删除会话缓存；本地签名密钥和配对文件保留".into();
-                    cleared.map_err(|_| "已退出账号，但本地会话缓存删除失败；请手动删除缓存")?;
+                    s.message = "已退出账号并删除会话；本地签名密钥和配对文件保留".into();
                 }
-                Action::SaveSession { passphrase } => {
-                    let passphrase = Zeroizing::new(passphrase);
-                    self.message("正在加密本地会话…");
-                    self.account
-                        .as_ref()
-                        .ok_or("请先登录 Apple ID")?
-                        .save_session(&self.ws, &passphrase)?;
-                    let mut s = lock(&self.state);
-                    s.cached_session = true;
-                    s.message = "加密会话已保存；重启后可使用本地密码恢复".into();
-                }
-                Action::RestoreSession { passphrase } => {
-                    if self.account.is_some() {
-                        return Err("当前已登录".into());
-                    }
-                    self.invalidate();
-                    self.message("解锁本地会话并向 Apple 验证…");
-                    let account =
-                        Account::restore_session(&self.ws, Zeroizing::new(passphrase)).await?;
-                    let mut s = lock(&self.state);
-                    s.logged_in = true;
-                    s.teams = account.teams.iter().map(Team::from).collect();
-                    s.selected_team = account.selected.clone();
-                    s.cached_session = true;
-                    s.message = "已恢复登录，Apple 团队查询通过".into();
-                    self.account = Some(account);
-                }
-                Action::ForgetSession => {
-                    session_cache::clear(&self.ws)?;
-                    let mut s = lock(&self.state);
-                    s.cached_session = false;
-                    s.message = "已删除本地会话缓存，当前登录不受影响".into();
+                Action::RestoreSession => self.restore(None).await?,
+                Action::MigrateSession { passphrase } => {
+                    self.restore(Some(Zeroizing::new(passphrase))).await?
                 }
                 Action::SelectTeam { team } => {
-                    self.account()?.choose(&team)?;
+                    let account = self.account.as_mut().ok_or("请先登录 Apple ID")?;
+                    let previous = account.selected.clone();
+                    account.choose(&team)?;
+                    if let Err(e) = account.save_session(&self.ws) {
+                        account.selected = previous;
+                        return Err(e);
+                    }
                     self.invalidate();
                     let mut s = lock(&self.state);
                     s.selected_team = Some(team);
                     s.portal = None;
-                    s.message = if s.cached_session {
-                        "已切换团队；重新保存会话可记住此团队"
-                    } else {
-                        "已选择开发者团队"
-                    }
-                    .into();
+                    s.message = "已选择并记住开发者团队".into();
                 }
                 Action::Portal => {
                     let portal = self.account()?.portal().await?;
@@ -591,19 +760,10 @@ impl Engine {
             }
         })
         .await?;
-        session_cache::clear(&self.ws)?;
-        {
-            let mut s = lock(&self.state);
-            s.logged_in = true;
-            s.cached_session = false;
-            s.teams = result.teams.iter().map(Team::from).collect();
-            s.selected_team = result.selected.clone();
-            s.message = "Apple 登录成功；可选择加密保存会话".into();
-        }
-        self.account = Some(result);
-        Ok(())
+        self.remember_account(result, "Apple 登录成功；会话已保存")
     }
     async fn inventory(&mut self) -> Result<()> {
+        let pending = PendingRefresh::read(&self.ws)?;
         {
             let mut s = lock(&self.state);
             s.device = None;
@@ -635,9 +795,18 @@ impl Engine {
             s.profile_parse_failures = failed;
             s.message = "已读取应用和描述文件，关闭只读会话…".into();
         }
+        let udid = d.info.udid.clone();
         d.finish()
             .await
             .map_err(|e| format!("应用及描述文件已读取；会话结束失败: {e}"))?;
+        let recovered = if let Some(pending) = pending {
+            if failed != 0 {
+                return Err("上次续签待核对；存在未解析描述文件，未清除记录".into());
+            }
+            Some(pending.finish_readback(&self.ws, &udid, &raw)?)
+        } else {
+            None
+        };
         let mut s = lock(&self.state);
         s.inventory_complete = true;
         if let Some(signed) = self.signed.as_mut()
@@ -648,6 +817,9 @@ impl Engine {
             s.message = message;
         } else {
             s.message = "自签应用清单已更新；到期时间来自描述文件候选".into();
+        }
+        if let Some(message) = recovered {
+            s.message = message;
         }
         Ok(())
     }
@@ -661,6 +833,9 @@ impl Engine {
         lock(&self.state).refresh_report = None;
         if !confirm {
             return Err("刷新需要明确确认".into());
+        }
+        if PendingRefresh::read(&self.ws)?.is_some() {
+            return Err("上次续签待核对，请先读取设备清单".into());
         }
         if self.account()?.team()?.team_id != team {
             return Err("开发者团队已变化，请刷新列表".into());
@@ -780,6 +955,7 @@ impl Engine {
                 r.profiles = parsed;
             }
         }
+        PendingRefresh::begin(&self.ws, udid, &fresh)?;
         for (i, raw) in fresh.iter().enumerate() {
             self.refresh_phase(
                 "installing",
@@ -826,6 +1002,7 @@ impl Engine {
             )
             .into());
         }
+        PendingRefresh::clear(&self.ws)?;
         let (profiles, failed) = profiles::parse_all(&observed);
         let info = d.info.clone();
         self.refresh_phase("closing", "新描述文件已全部读回，正在结束设备会话…");
@@ -1007,6 +1184,127 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_only_selects_authorized_team_and_due_apps() {
+        fn app(id: &str, team: &str, expiry: &str) -> ManagedApp {
+            ManagedApp {
+                id: id.into(),
+                name: id.into(),
+                version: "1".into(),
+                team: team.into(),
+                expiration: expiry.into(),
+                components: vec![managed::Component {
+                    bundle_id: id.into(),
+                    expiration: expiry.into(),
+                    history_count: 1,
+                }],
+            }
+        }
+        let now = SystemTime::from(plist::Date::from_xml_format("2027-01-01T00:00:00Z").unwrap());
+        let mut view = View {
+            inventory_complete: true,
+            managed_apps: vec![
+                app("due", "TEAM", "2027-01-02T00:00:00Z"),
+                app("fresh", "TEAM", "2027-01-05T00:00:00Z"),
+                app("other", "OTHER", "2027-01-01T00:00:00Z"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            cli_selection(&view, "TEAM", &RefreshOptions::default(), now).unwrap(),
+            ["due"]
+        );
+        assert_eq!(
+            cli_selection(
+                &view,
+                "TEAM",
+                &RefreshOptions {
+                    all: true,
+                    ..Default::default()
+                },
+                now
+            )
+            .unwrap(),
+            ["due", "fresh"]
+        );
+        let selected = RefreshOptions {
+            app_ids: vec!["fresh".into()],
+            all: false,
+        };
+        assert_eq!(
+            cli_selection(&view, "TEAM", &selected, now).unwrap(),
+            ["fresh"]
+        );
+        assert!(cli_selection(&view, "OTHER", &selected, now).is_err());
+        view.profile_parse_failures = 1;
+        assert!(cli_selection(&view, "TEAM", &RefreshOptions::default(), now).is_err());
+    }
+
+    #[test]
+    fn interrupted_refresh_records_survive_restart_and_verify_device() {
+        let root = Scratch::new(&std::env::temp_dir()).unwrap();
+        let ws = Workspace::open(root.0.clone()).unwrap();
+        let fresh = vec![b"first-profile".to_vec(), b"second-profile".to_vec()];
+        assert!(PendingRefresh::read(&ws).unwrap().is_none());
+        PendingRefresh::begin(&ws, "synthetic-device", &fresh).unwrap();
+        let reopened = Workspace::open(root.0.clone()).unwrap();
+        let pending = PendingRefresh::read(&reopened).unwrap().unwrap();
+        assert!(
+            pending
+                .finish_readback(&reopened, "other-device", &fresh)
+                .is_err()
+        );
+        assert!(PendingRefresh::read(&reopened).unwrap().is_some());
+        for verified in 0..fresh.len() {
+            let pending = PendingRefresh::read(&reopened).unwrap().unwrap();
+            let message = pending
+                .finish_readback(&reopened, "synthetic-device", &fresh[..verified])
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(&format!("{verified}/2")));
+            assert!(PendingRefresh::read(&reopened).unwrap().is_some());
+        }
+        assert!(
+            pending
+                .finish_readback(&reopened, "synthetic-device", &fresh)
+                .unwrap()
+                .contains("2/2")
+        );
+        assert!(PendingRefresh::read(&reopened).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_automatic_session_restore_preserves_cache() {
+        let root = Scratch::new(&std::env::temp_dir()).unwrap();
+        let ws = Workspace::open(root.0.clone()).unwrap();
+        let data = session_cache::SessionData {
+            email: "invalid".into(),
+            server: "https://example.invalid".into(),
+            team: Some("TEAM".into()),
+            token: "synthetic".into(),
+            adsid: "synthetic".into(),
+            duration: 1,
+            expiry: 2,
+        };
+        session_cache::save(&ws, &data).unwrap();
+        let handle = EngineHandle::start(ws).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.with_state(|v| v.busy) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        handle.with_state(|view| {
+            assert_eq!(view.task_kind, Some("restore_session"));
+            assert_eq!(view.session, session_cache::CacheState::Saved);
+            assert!(!view.logged_in);
+            assert!(view.error);
+        });
+        let ws = Workspace::open(root.0.clone()).unwrap();
+        assert_eq!(session_cache::load(&ws, None).unwrap().token, data.token);
+    }
 
     #[test]
     fn delayed_or_duplicate_submission_cannot_advance_task() {

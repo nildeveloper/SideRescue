@@ -24,13 +24,12 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
-    net::TcpListener,
     sync::Semaphore,
     time::timeout,
 };
 use zeroize::Zeroizing;
 
-const HOST: &str = "127.0.0.1:8765";
+const HOST: &str = storage::LOCAL_ENDPOINT;
 const ORIGIN: &str = "http://127.0.0.1:8765";
 const PAGE: &str = include_str!("../web/index.html");
 const CSS: &str = include_str!("../web/style.css");
@@ -421,9 +420,9 @@ impl Web {
 }
 
 pub async fn serve(root: PathBuf) -> Result<()> {
+    let listener = storage::reserve_instance().await?;
     let workspace = Workspace::open(root)?;
-    let listener = TcpListener::bind(HOST).await?;
-    // Only the process that owns the listening port can reclaim staging files.
+    // Only the process that holds the instance socket can reclaim staging files.
     if Scratch::remove_stale(&workspace.root).is_err() {
         eprintln!("[WARN] Some stale SideRescue work directories could not be removed");
     }

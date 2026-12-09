@@ -11,7 +11,7 @@ mod web;
 use std::{error::Error, path::PathBuf, process::ExitCode, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const HELP: &str = "SideRescue — Pocket Distro signing manager\n\
-Usage:\n  siderescue [serve] [--state-dir PATH]\n  siderescue doctor\n  siderescue probe\n  siderescue device <pairing-file>\n  siderescue profiles <pairing-file>\n  siderescue apps <pairing-file>\n\
+Usage:\n  siderescue [serve] [--state-dir PATH]\n  siderescue refresh [--all | --app BUNDLE_ID ...] [--timeout SECONDS] [--state-dir PATH]\n  siderescue doctor\n  siderescue probe\n  siderescue device <pairing-file>\n  siderescue profiles <pairing-file>\n  siderescue apps <pairing-file>\n\
 GUI listens only on 127.0.0.1:8765; open the private URL printed by the server.\nDevice commands use LocalDevVPN 10.7.0.1:62078.";
 
 // Use a single rustls/ring provider on the ARM64 Linux host.
@@ -83,12 +83,62 @@ async fn run() -> Result<()> {
         ("device" | "profiles" | "apps", 2) => {
             device::inspect(PathBuf::from(&args[1]), command).await?
         }
+        ("refresh", _) => refresh_command(&args[1..]).await?,
         ("serve", 0 | 1) => web::serve(storage::Workspace::default_path()?).await?,
         ("serve", 3) if args[1] == "--state-dir" => web::serve(PathBuf::from(&args[2])).await?,
         _ => return Err(format!("Invalid arguments.\n{HELP}").into()),
     }
     Ok(())
 }
+async fn refresh_command(args: &[std::ffi::OsString]) -> Result<()> {
+    let mut root = None;
+    let mut options = engine::RefreshOptions::default();
+    let mut timeout = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--all") if !options.all && options.app_ids.is_empty() => options.all = true,
+            Some("--app") if !options.all => {
+                let id = args
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .ok_or("--app requires a Bundle ID")?;
+                options.app_ids.push(id.to_owned());
+            }
+            Some("--state-dir") if root.is_none() => {
+                root = Some(PathBuf::from(
+                    args.next().ok_or("--state-dir requires a path")?,
+                ));
+            }
+            Some("--timeout") if timeout.is_none() => {
+                let seconds: u64 = args
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .ok_or("--timeout requires seconds")?
+                    .parse()?;
+                if !(1..=3600).contains(&seconds) {
+                    return Err("--timeout must be 1–3600 seconds".into());
+                }
+                timeout = Some(Duration::from_secs(seconds));
+            }
+            _ => return Err(format!("Invalid refresh arguments.\n{HELP}").into()),
+        }
+    }
+    let root = match root {
+        Some(path) => path,
+        None => storage::Workspace::default_path()?,
+    };
+    let task = engine::refresh_cli(root, options);
+    if let Some(limit) = timeout {
+        tokio::time::timeout(limit, task)
+            .await
+            .map_err(|_| "续签超时；下次先读回核对，勿直接重复安装")?
+    } else {
+        task.await
+    }
+}
+
 async fn doctor() -> Result<()> {
     println!("SideRescue {}", env!("CARGO_PKG_VERSION"));
     println!(
