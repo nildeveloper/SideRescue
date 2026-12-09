@@ -1,6 +1,6 @@
 # SideRescue
 
-轻量级 iOS 自签应用管理工具，运行于 [Pocket Distro](https://github.com/pocketdistro/pocketdistro)，提供本地 Web 界面。无需电脑即可在手机上续签应用、管理开发证书及签名安装 IPA。
+轻量级 iOS 自签应用管理工具，运行于 ARM64 Linux 环境（推荐 [Pocket Distro](https://github.com/pocketdistro/pocketdistro)），提供本地 Web 界面。无需电脑即可在手机上续签应用、管理开发证书及签名安装 IPA。
 
 基于 Rust 开发，以 ARM64 Linux 静态二进制分发，无需额外运行时依赖。
 
@@ -15,22 +15,32 @@
 
 ## 兼容性
 
-当前仅支持传统 **Lockdown Pairing File**（含 Lockdown 证书和私钥的 `.plist` 或 `.mobiledevicepairing` 文件）。iOS 17.3.1 已在真机运行，其他旧版本尚未逐一验证。
+### 设备通信
 
-暂不支持 iOS 17.4 及以上推荐使用的 **Remote Pairing（RPPairing）** 协议。
+SideRescue 基于传统 **Lockdown** 协议与 iOS 设备通信，需要有效的 Lockdown 配对文件（含 Lockdown 证书和私钥的 `.plist` 或 `.mobiledevicepairing` 文件），暂不支持 **Remote Pairing（RPPairing）**。
+
+- **iOS 17.3.1**：已通过真机验证。
+- **其他 iOS 版本（包括 iOS 17.4 及以上）**：SideRescue 不以 17.4 为版本限制，只要能够通过 LocalDevVPN 建立有效的 Lockdown 连接，即可尝试使用；尚未逐一验证。
+- **iOS 26.4 及以上**：受系统对本机 VPN 下 Lockdown 连接的限制，当前方案可能无法正常工作。
+
+### 运行环境
+
+推荐使用 [Pocket Distro](https://apps.apple.com/app/id6838355342)（要求 iOS 17.0 及以上）。这一最低系统版本要求来自 Pocket Distro，并非 SideRescue 自身的协议限制。
+
+SideRescue 以 ARM64 Linux 静态二进制分发，不强制依赖 Pocket Distro。低于 iOS 17.0 的设备可自行尝试其他兼容的 Linux 运行环境；需要支持 AArch64 ELF 可执行文件、通过 TCP 访问 LocalDevVPN 对端 `10.7.0.1:62078`，以及访问本地 Web 服务。其他 Linux 运行环境尚未经过兼容性验证。
 
 ## 快速开始
 
 ### 环境要求
 
-- [Pocket Distro](https://apps.apple.com/app/id6838355342)（ARM64 Linux）
+- ARM64 Linux 环境（推荐 [Pocket Distro](https://apps.apple.com/app/id6838355342)，iOS 17.0 及以上）
 - LocalDevVPN
 - 有效的 Lockdown 配对文件（可通过 idevice_pair 的 Lockdown 模式获取）
 - Apple ID
 
 ### 安装与启动
 
-在 Pocket Distro 终端执行：
+在 Pocket Distro 或其他兼容的 ARM64 Linux 终端执行：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nildeveloper/SideRescue/main/install.sh | sh
@@ -39,9 +49,9 @@ siderescue
 
 重新执行安装命令即可更新，也可在 `sh -s -- v0.1.0` 中指定版本。安装脚本下载 GitHub Releases 中的 ARM64 成品并校验 SHA-256，保留本地数据。
 
-也可从 [Releases](https://github.com/nildeveloper/SideRescue/releases) 手动下载并解压，在 Pocket Distro 中执行 `chmod +x siderescue && ./siderescue`。
+也可从 [Releases](https://github.com/nildeveloper/SideRescue/releases) 手动下载并解压，在 Linux 运行环境中执行 `chmod +x siderescue && ./siderescue`。
 
-在 Pocket Distro 的 **Ports** 中打开端口 `8765`，首次输入终端显示的会话密钥。可选择「记住此浏览器（30 天）」以自动连接；在设置中可随时取消信任。
+在 Pocket Distro 的 **Ports** 中打开端口 `8765`（其他 Linux 环境需提供等效的本地 Web 访问方式），首次输入终端显示的会话密钥。可选择「记住此浏览器（30 天）」以自动连接；在设置中可随时取消信任。
 
 ### 使用
 
