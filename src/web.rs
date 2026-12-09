@@ -357,6 +357,12 @@ impl Web {
         else {
             return fail(400, "missing or invalid task state");
         };
+        if route == "/api/restore/skip" {
+            return match self.engine.skip_startup_restore(base) {
+                Ok(()) => respond(202, json!({"accepted":true})),
+                Err(e) => fail(409, &e.to_string()),
+            };
+        }
         if route == "/api/otp" {
             let Ok(input) = timeout(JSON_TIMEOUT, read_json::<Otp>(headers, body)).await else {
                 return body_timed_out();

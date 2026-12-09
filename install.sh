@@ -13,7 +13,7 @@ main() {
             case "$version" in *[!A-Za-z0-9._-]*) fail "invalid release tag" ;; esac
             base="https://github.com/nildeveloper/SideRescue/releases/download/$version"
             ;;
-        *) fail "use latest or a version tag, for example v0.1.0" ;;
+        *) fail "use latest or a version tag, for example v0.2.0" ;;
     esac
     [ "$(uname -s)" = Linux ] || fail "ARM64 Linux is required (Pocket Distro)."
     case "$(uname -m)" in aarch64|arm64) ;; *) fail "ARM64 Linux is required (Pocket Distro)." ;; esac

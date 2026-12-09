@@ -1,8 +1,8 @@
 //! Classic Lockdown transport for the local VPN peer. No RSD or remote pairing.
 use crate::{Result, profiles};
 use idevice::{
-    Idevice,
-    afc::{AfcClient, opcode::AfcFopenMode},
+    Idevice, IdeviceError,
+    afc::{AfcClient, errors::AfcError, opcode::AfcFopenMode},
 };
 use plist::{Dictionary, Value};
 use rustls::{
@@ -583,17 +583,16 @@ impl Session {
         nonce: &str,
         on_request: impl FnOnce(),
         mut progress: impl FnMut(String),
-    ) -> Result<Vec<App>> {
+    ) -> Result<(Vec<App>, bool)> {
         let entries = bundle_entries(bundle)?;
-        let remote = format!("/PublicStaging/SideRescue-{nonce}.app");
+        let remote = staging_path(nonce)?;
         let socket = self.service("com.apple.afc").await?;
         let mut afc = AfcClient::new(Idevice::new(socket, "SideRescue"));
         let _ = bounded("PublicStaging", afc.mk_dir("/PublicStaging")).await;
         self.hb
             .guard(bounded("create staging", afc.mk_dir(remote.clone())))
             .await?;
-        let upload = self
-            .hb
+        self.hb
             .guard(async {
                 let total = entries.len();
                 let mut buffer = vec![0; 128 * 1024];
@@ -625,19 +624,9 @@ impl Session {
                 }
                 Ok(())
             })
-            .await;
-        if let Err(e) = upload {
-            let _ = bounded("cleanup staging", afc.remove_all(remote.clone())).await;
-            return Err(e);
-        }
+            .await?;
         progress("请求安装，期间请勿退出".into());
-        let mut proxy = match self.service("com.apple.mobile.installation_proxy").await {
-            Ok(proxy) => proxy,
-            Err(e) => {
-                let _ = bounded("cleanup staging", afc.remove_all(remote)).await;
-                return Err(e);
-            }
-        };
+        let mut proxy = self.service("com.apple.mobile.installation_proxy").await?;
         let mut req = dict(&[("Command", "Install"), ("PackagePath", &remote)]);
         req.insert(
             "ClientOptions".into(),
@@ -668,7 +657,7 @@ impl Session {
                 "Install not confirmed; staging retained, inspect device before retry".into(),
             );
         }
-        let _ = bounded("cleanup staging", afc.remove_all(remote)).await;
+        let staging_cleared = remove_staging(&mut afc, remote).await.is_ok();
         drop(afc);
         let apps = self
             .apps()
@@ -677,8 +666,36 @@ impl Session {
         if !apps.iter().any(|a| a.id == expected_id) {
             return Err("Installation returned Complete, but app not found in inventory".into());
         }
-        Ok(apps)
+        Ok((apps, staging_cleared))
     }
+
+    pub async fn cleanup_staging(&mut self, nonce: &str) -> Result<()> {
+        let remote = staging_path(nonce)?;
+        let socket = self.service("com.apple.afc").await?;
+        let mut afc = AfcClient::new(Idevice::new(socket, "SideRescue"));
+        self.hb.guard(remove_staging(&mut afc, remote)).await
+    }
+}
+
+fn staging_path(nonce: &str) -> Result<String> {
+    if nonce.len() != 64
+        || !nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("安装暂存记录标识无效".into());
+    }
+    Ok(format!("/PublicStaging/SideRescue-{nonce}.app"))
+}
+
+async fn remove_staging(afc: &mut AfcClient, remote: String) -> Result<()> {
+    bounded("cleanup staging", async {
+        match afc.remove_all(remote).await {
+            Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => Ok(()),
+            result => result,
+        }
+    })
+    .await
 }
 fn status_zero(d: &Dictionary) -> Result<()> {
     if d.get("Status").and_then(Value::as_unsigned_integer) == Some(0) {
@@ -877,6 +894,16 @@ mod usb_validation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staging_cleanup_paths_use_owned_nonces() {
+        let nonce = "a".repeat(64);
+        assert_eq!(
+            staging_path(&nonce).unwrap(),
+            format!("/PublicStaging/SideRescue-{nonce}.app")
+        );
+        assert!(staging_path("existing.app").is_err());
+    }
+
     #[tokio::test]
     async fn framing_rejects_oversize() {
         let (client, mut server) = tokio::io::duplex(4096);

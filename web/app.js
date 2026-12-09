@@ -10,7 +10,7 @@ let state=null, rendered={}, pending=false, online=false, pollPromise=null, poll
 let countdownTimer=null;
 let unchangedPolls=0,lastProgress='',rememberRequested=false;
 let operation=null, clientFeedback=null, otpPending=false;
-const labels={pairing:'导入配对文件',certificate:'暂存证书',ipa:'导入 IPA',login:'Apple 登录',logout:'退出登录',restore_session:'恢复登录',migrate_session:'迁移旧会话',select_team:'选择团队',portal:'刷新开发者资料',inventory:'读取设备',refresh:'刷新应用',sign:'签名 IPA',install:'安装应用',import_certificate:'导入证书',export_certificate:'生成证书备份',discard_signed:'丢弃签名产物'};
+const labels={pairing:'导入配对文件',certificate:'暂存证书',ipa:'导入 IPA',login:'Apple 登录',logout:'退出登录',restore_session:'恢复登录',select_team:'选择团队',portal:'刷新开发者资料',inventory:'读取设备',refresh:'刷新应用',sign:'签名 IPA',install:'安装应用',acknowledge_install:'清理安装暂存',import_certificate:'导入证书',export_certificate:'生成证书备份',discard_signed:'丢弃签名产物'};
 const uploads={
  pairing:{input:'pairing-file',button:'upload-pairing',limit:1024*1024,hint:'支持 .plist / .mobiledevicepairing（最大 1 MiB）。'},
  certificate:{input:'p12-file',button:'upload-p12',limit:1024*1024,hint:'选择 .p12 / .pfx 文件（最大 1 MiB）。'},
@@ -38,6 +38,7 @@ function goTo(tab,target){
  for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;b.classList.toggle('active',active);b.setAttribute('aria-current',active?'page':'false');show(b.dataset.tab+'-panel',active);}
  if(target)el(target).scrollIntoView({block:'start',behavior:'auto'});else window.scrollTo(0,0);
 }
+function canSkipRestore(){return online&&state?.busy&&state.task_kind==='restore_session'&&!state.task_request_id;}
 function renderFeedback(){
  const feedback=!online&&!pending
   ?{tone:'warn',title:'连接中断',message:operation?'任务结果尚未确认。返回 Pocket Distro 后会重新查询，不会自动重试。':'请返回 Pocket Distro 确认服务仍在运行。'}
@@ -51,11 +52,15 @@ function renderFeedback(){
  if(state?.task_kind==='refresh'&&state.refresh_report)next=[state.busy?'查看进度':'查看结果','apps','refresh-report'];
  else if(!state?.busy&&!operation){
   if(state?.task_kind==='pairing'&&state.paired&&!state.error)next=['验证设备','settings','pairing-panel'];
+  else if(state?.pending_refresh)next=['查看待核对续签','apps','pending-refresh'];
+  else if(state?.pending_installs?.length)next=['查看待核对安装','apps','pending-installs'];
   else if(state?.signed)next=['查看签名','apps','signed'];
   else if(state?.refresh_report)next=['查看结果','apps','refresh-report'];
  }
  show('notice-next',!!next&&online&&!pending);
  if(next){setText('notice-next',next[0]);el('notice-next').onclick=()=>goTo(next[1],next[2]);}
+ show('skip-restore',canSkipRestore());
+ el('skip-restore').disabled=pending;
  renderFiles();
 }
 function observeOperation(s){
@@ -216,7 +221,7 @@ async function upload(kind){
  if(kind==='pairing'&&state?.paired&&!await confirmAction('替换配对文件','成功后需要重新连接设备。','替换'))return;
  await submit(kind,'/api/upload/'+kind,file,true);
 }
-function refreshable(a,s=state){return !!s?.paired&&!!s.logged_in&&!!s.inventory_complete&&!s.profile_parse_failures&&a.team===s.selected_team;}
+function refreshable(a,s=state){return !!s?.paired&&!!s.logged_in&&!!s.inventory_complete&&!s.profile_parse_failures&&!s.pending_refresh&&a.team===s.selected_team;}
 function refreshIds(){return (state?.managed_apps||[]).filter(a=>refreshable(a)).map(a=>a.id);}
 async function refreshApps(ids){
  const selected=(state?.managed_apps||[]).filter(a=>ids.includes(a.id)&&refreshable(a));
@@ -246,7 +251,7 @@ function renderApps(){
   const report=state.refresh_report;
   if(report?.app_ids.includes(a.id)){
    const result=document.createElement('p');result.className='hint tip '+(report.status==='verified'?'good':report.status==='failed'?'warn':'info');
-   result.textContent=report.status==='verified'?'上次 Profile 已安装 · 实际续签待验证':report.status==='failed'?'上次刷新未全部完成 · 请查看结果':'刷新处理中';
+   result.textContent=report.status==='verified'?'描述文件已读回 · 应用有效期待核对':report.status==='failed'?'上次刷新未全部完成 · 请查看结果':'刷新处理中';
    card.append(result);
   }
   list.append(card);
@@ -257,6 +262,35 @@ function renderProfiles(){
  const profiles=state.profiles||[];
  if(!profiles.length)empty(list,'暂无描述文件');
  for(const p of profiles)list.append(row(p.bundle_id,p.team+' · '+(p.development?'开发':'其他'),date(p.expiration)));
+}
+function renderPendingRefresh(pending){
+ show('pending-refresh',!!pending);
+ if(!pending)return;
+ setText('pending-refresh-message',pending.message);
+ show('acknowledge-refresh',pending.status==='partial');
+ const list=el('pending-profile-list');list.replaceChildren();
+ for(const [id,verified] of Object.entries(pending.profiles||{}))list.append(row(id,null,verified?'已读回':'待确认'));
+}
+function installPending(s){return s.pending_installs?.some(p=>p.bundle_id===s.signed?.bundle_id);}
+function renderPendingInstalls(s){
+ const installs=s.pending_installs||[];
+ show('pending-installs',installs.length>0);
+ if(!installs.length)return;
+ show('read-install',!s.inventory_complete);
+ setText('pending-install-hint',s.inventory_complete?'请在 iPhone 确认安装已经结束，再清理暂存。':'先读回设备清单，核对安装结果。');
+ const list=el('pending-install-list');list.replaceChildren();
+ for(const install of installs){
+  const detail=s.inventory_complete?(install.version===null?'设备清单无此 App':'设备版本 '+install.version):null;
+  const item=row(install.bundle_id,detail);
+  if(s.inventory_complete){
+   const button=document.createElement('button');button.className='secondary action';button.textContent='确认并清理';
+   button.onclick=async()=>{
+    if(await confirmAction('清理安装暂存',install.bundle_id+'\n请确认 iPhone 上的安装已经结束。','确认并清理'))await act({action:'acknowledge_install',bundle_id:install.bundle_id,confirm:true});
+   };
+   item.append(button);
+  }
+  list.append(item);
+ }
 }
 function renderRefresh(){
  const report=state.refresh_report;
@@ -269,13 +303,17 @@ function renderRefresh(){
  el('refresh-report').className='panel report '+(verified?'good':failed?'error':'info');
  setText('refresh-names',report.app_names.join('、'));
  setText('refresh-message',report.message);
- setText('refresh-count-detail','安装回执 '+report.acknowledged+' / '+report.total+' · 已读回 '+report.verified_ids.length+' / '+report.total);
+ const present=report.already_present_ids.length,acknowledged=report.acknowledged;
+ setText('refresh-count-detail','设备已有 '+present+' · 安装回执 '+acknowledged+' / '+(report.total-present)+' · 已读回 '+report.verified_ids.length+' / '+report.total);
  const progress=el('refresh-progress');progress.max=Math.max(1,report.total);
  if(!verified&&!failed&&['fetching','checking','readback','closing'].includes(report.status))progress.removeAttribute('value');
- else progress.value=report.status==='installing'?report.acknowledged:report.verified_ids.length;
+ else progress.value=report.status==='installing'?present+acknowledged:report.verified_ids.length;
  const list=el('refresh-result-list');list.replaceChildren();
- for(const [i,p] of report.profiles.entries()){
-  const result=report.verified_ids.includes(p.bundle_id)?'已读回':i<report.acknowledged?'已应答，待核验':'未确认';
+ let remainingAcks=acknowledged;
+ for(const p of report.profiles){
+  const existing=report.already_present_ids.includes(p.bundle_id);
+  const received=!existing&&remainingAcks-- >0;
+  const result=existing?'设备已有':report.verified_ids.includes(p.bundle_id)?'已读回':received?'已应答，待核验':'待确认';
   list.append(row(p.bundle_id,date(report.previous_expirations[p.bundle_id])+' → '+date(p.expiration),result));
  }
 }
@@ -299,7 +337,9 @@ function render(s){
  tip('app-hint',s.profile_parse_failures||!s.inventory_complete?'warn':'info');
  setText('profile-hint',s.profile_parse_failures?'存在未解析描述文件；保守续签将停止。':'只读历史清单，不等同于实际签名有效期。');
  tip('profile-hint',s.profile_parse_failures?'warn':'info');
- changed('apps',[s.managed_apps,s.selected_team,s.logged_in,s.inventory_complete,s.profile_parse_failures,s.refresh_report?.status,s.refresh_report?.id],renderApps);
+ changed('pending-refresh',s.pending_refresh,()=>renderPendingRefresh(s.pending_refresh));
+ changed('pending-installs',[s.pending_installs,s.inventory_complete],()=>renderPendingInstalls(s));
+ changed('apps',[s.managed_apps,s.selected_team,s.logged_in,s.inventory_complete,s.profile_parse_failures,!!s.pending_refresh,s.refresh_report?.status,s.refresh_report?.id],renderApps);
  updateAppCountdowns();
  changed('profiles',s.profiles,renderProfiles);
  changed('portal',s.portal,()=>{
@@ -314,14 +354,12 @@ function render(s){
  setText('p12-status',s.p12_import_ready?'P12 已暂存，输入密码后导入。':'仅导入当前团队有效 RSA 签名证书，不覆盖不同的本地私钥。');
  show('download-p12',!!s.p12_export_id);
  show('login-box',!s.logged_in);show('account-box',s.logged_in);
- show('restore-box',!s.logged_in&&s.session==='saved');show('migration-box',!s.logged_in&&s.session==='legacy');show('clear-session',!s.logged_in&&s.session!=='missing');
+ show('restore-box',!s.logged_in&&s.session==='saved');show('clear-session',!s.logged_in&&s.session!=='missing');
  changed('teams',[s.teams,s.selected_team],()=>{const sel=el('team');sel.replaceChildren();for(const t of s.teams){const o=document.createElement('option');o.value=t.id;o.textContent=t.name+' · '+t.kind+' ('+t.id+')';sel.append(o);}if(s.selected_team)sel.value=s.selected_team;});
  changed('ipa',[s.ipa,s.selected_team],()=>{setText('ipa-info',s.ipa?s.ipa.name+' · '+s.ipa.bundle_id+' · '+s.ipa.extensions+' 个扩展':'尚未导入 IPA');el('expected-id').value=s.ipa&&s.selected_team?s.ipa.bundle_id+'.'+s.selected_team:'';el('embed-private-key').checked=false;});
  show('signed',!!s.signed);changed('signed',s.signed,()=>{const l=el('signed-info');l.replaceChildren();if(s.signed){l.append(row(s.signed.bundle_id,'签名描述文件 '+s.signed.profiles.length));for(const p of s.signed.profiles)l.append(row(p.bundle_id,'有效期',date(p.expiration)));}});
- const needsReadback=s.signed?.install_status==='needs_readback',retry=s.signed?.install_status==='retry_after_readback';
- show('install-hint',needsReadback||retry);
- setText('install-hint',needsReadback?'上次安装结果未确认，请先读回设备清单。':'已读回设备清单。在 iPhone 核对结果后可确认重试。');
- setText('install',needsReadback?'读回设备清单':retry?'重新确认安装':'确认安装到设备');
+ show('install-hint',installPending(s));
+ setText('install-hint','请先在上方核对这款 App 的安装结果并清理暂存。');
  renderBrowserTrust();
  renderTask(s);
 }
@@ -344,6 +382,8 @@ function updateButtons(){
  el('export-p12').disabled=busy||!state.selected_team;
  el('download-p12').disabled=busy||!state.p12_export_id;
  el('inventory').disabled=busy||!state.paired;
+ el('read-install').disabled=busy||!state.paired;
+ el('acknowledge-refresh').disabled=busy||state.pending_refresh?.status!=='partial';
  el('check-pairing').disabled=busy||!state.paired;
  el('setup-action').disabled=busy;
  for(const [kind,config] of Object.entries(uploads)){
@@ -356,7 +396,7 @@ function updateButtons(){
  for(const b of document.querySelectorAll('[data-app-id]'))b.disabled=!ready||!refreshable(state.managed_apps.find(a=>a.id===b.dataset.appId)||{});
  el('sign').disabled=busy||!state.paired||!state.selected_team||!state.ipa;
  el('embed-private-key').disabled=el('sign').disabled;
- el('install').disabled=busy||!state.signed;el('discard').disabled=busy||!state.signed;
+ el('install').disabled=busy||!state.signed||installPending(state);el('discard').disabled=busy||!state.signed;
  for(const b of document.querySelectorAll('#otp-modal button'))b.disabled=otpPending||!online;
  el('otp-sms').disabled=otpPending||!online||!state.otp?.options.length;
 }
@@ -448,6 +488,10 @@ el('browser-trust-action').onclick=async()=>{
 };
 el('login-form').onsubmit=e=>{e.preventDefault();const pass=el('password').value;el('password').value='';act({action:'login',email:el('email').value.trim(),password:pass,server:el('anisette').value});};
 el('inventory').onclick=()=>act({action:'inventory'});
+el('read-install').onclick=()=>act({action:'inventory'});
+el('acknowledge-refresh').onclick=async()=>{
+ if(state?.pending_refresh?.status==='partial'&&await confirmAction('确认上次续签结果','请先在 iPhone 核对应用状态。确认后可以重新选择需要续签的应用。','确认核对'))await act({action:'inventory',acknowledge_partial:true});
+};
 el('portal').onclick=()=>act({action:'portal'});
 el('logout').onclick=()=>act({action:'logout'});
 el('select-team').onclick=()=>act({action:'select_team',team:el('team').value});
@@ -471,7 +515,13 @@ el('download-p12').onclick=async()=>{
 };
 el('prepare').onclick=()=>refreshApps(refreshIds());
 el('retry-session').onclick=()=>act({action:'restore_session'});
-el('migrate-form').onsubmit=e=>{e.preventDefault();const passphrase=el('migration-passphrase').value;el('migration-passphrase').value='';act({action:'migrate_session',passphrase});};
+el('skip-restore').onclick=async()=>{
+ if(pending||!canSkipRestore())return;
+ pending=true;renderFeedback();
+ try{await api('/api/restore/skip',{},false,state.task_id);}
+ catch(e){error(e.message);}
+ finally{pending=false;await tick(true);}
+};
 el('clear-session').onclick=async()=>{if(await confirmAction('清除本地会话','下次启动时需要重新登录。','清除'))act({action:'logout'});};
 el('sign').onclick=async()=>{
  const id=el('expected-id').value.trim(),embed_private_key=el('embed-private-key').checked;
@@ -485,11 +535,8 @@ el('sign').onclick=async()=>{
 };
 el('install').onclick=async()=>{
  const signed=state?.signed;
- if(!signed)return;
- if(signed.install_status==='needs_readback')return act({action:'inventory'});
- const retry=signed.install_status==='retry_after_readback';
- const message=signed.bundle_id+'\n'+(retry?'请先在 iPhone 核对上次安装结果。':'')+'如果应用已存在，将尝试兼容的覆盖安装。';
- if(await confirmAction(retry?'重新安装应用':'安装应用',message,retry?'确认重试':'安装'))await act({action:'install',id:signed.id,confirm:true});
+ if(!signed||installPending(state))return;
+ if(await confirmAction('安装应用',signed.bundle_id+'\n如果应用已存在，将尝试兼容的覆盖安装。','安装'))await act({action:'install',id:signed.id,confirm:true});
 };
 el('discard').onclick=()=>act({action:'discard_signed'});
 async function otp(action,extra={}){

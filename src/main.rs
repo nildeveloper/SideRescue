@@ -4,6 +4,7 @@ mod engine;
 mod ipa;
 mod managed;
 mod profiles;
+mod recovery;
 mod session_cache;
 mod storage;
 mod web;

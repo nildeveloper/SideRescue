@@ -110,6 +110,51 @@ pub fn safe_error(stage: &str, e: Report) -> Box<dyn std::error::Error + Send + 
     }
     format!("{stage} failed; check network, account, and selected team").into()
 }
+
+fn session_validation_error(e: Report) -> Box<dyn std::error::Error + Send + Sync> {
+    // Use only typed errors, HTTP status, and the service name. Error strings
+    // and request URLs can contain account information.
+    let reason = e.iter_reports().find_map(|report| {
+        if let Some(
+            SideloadError::AuthWithMessage(code, _) | SideloadError::DeveloperError(code, _),
+        ) = report.downcast_current_context::<SideloadError>()
+        {
+            return Some(format!(
+                "Apple 返回会话验证错误（代码 {code}），请重新登录 Apple ID"
+            ));
+        }
+
+        let error = report
+            .downcast_current_context::<reqwest::Error>()
+            .or_else(|| {
+                match report.downcast_current_context::<reqwest_middleware::Error>()? {
+                    reqwest_middleware::Error::Reqwest(error) => Some(error),
+                    reqwest_middleware::Error::Middleware(_) => None,
+                }
+            })?;
+        let service = match error.url() {
+            Some(url) if apple_url(url) => "Apple",
+            Some(_) => "Anisette",
+            None => "会话验证服务",
+        };
+        Some(match error.status().map(|status| status.as_u16()) {
+            Some(code @ (401 | 403)) if service == "Apple" => {
+                format!("Apple 拒绝验证会话（HTTP {code}），请重新登录 Apple ID")
+            }
+            Some(code) => format!("{service} 返回 HTTP {code}，请稍后重试连接"),
+            None if error.is_timeout() => format!("等待 {service} 响应超时，请重试连接"),
+            None if error.is_request() || error.is_body() => {
+                format!("与 {service} 的请求未完成，请检查网络后重试连接")
+            }
+            None => return None,
+        })
+    });
+    let reason = reason.unwrap_or_else(|| {
+        "Apple 会话验证失败，请重试连接。若持续失败，请重新登录 Apple ID".into()
+    });
+    format!("{reason}。已保留本地会话。").into()
+}
+
 fn apple_url(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
         && url.port_or_known_default() == Some(443)
@@ -361,8 +406,8 @@ impl Account {
         let validate = std::time::Instant::now();
         let teams = tokio::time::timeout(Duration::from_secs(90), dev.list_teams())
             .await
-            .map_err(|_| "Apple 会话验证超时；已保留会话，可重试")?
-            .map_err(|e| safe_error("Apple 会话验证（已保留缓存；失效时请重新登录）", e))?;
+            .map_err(|_| "Apple 会话验证超时。已保留本地会话，可重试连接。")?
+            .map_err(session_validation_error)?;
         eprintln!(
             "[session] load={}ms init={}ms validate={}ms",
             load_ms,
@@ -737,6 +782,26 @@ pub fn response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_session_validation_reports_the_service_without_exposing_request_data() {
+        let cases = [
+            (401, "developerservices2.apple.com", "请重新登录 Apple ID"),
+            (503, "new.ani.sidestore.io", "Anisette 返回 HTTP 503"),
+        ];
+        for (status, host, expected) in cases {
+            let response =
+                reqwest::Response::from(http::Response::builder().status(status).body("").unwrap());
+            let url = reqwest::Url::parse(&format!("https://{host}/?account=synthetic")).unwrap();
+            let error = response.error_for_status().unwrap_err().with_url(url);
+            let report = rootcause::report!(reqwest_middleware::Error::Reqwest(error));
+            let message = session_validation_error(report.into()).to_string();
+            assert!(message.contains(expected));
+            assert!(message.contains("已保留本地会话"));
+            assert!(!message.contains("synthetic"));
+        }
+    }
+
     #[test]
     fn restrict_apple_destinations() {
         for u in [

@@ -20,16 +20,18 @@
 </section>
 <section id="unlock" class="panel" hidden><h2>连接本地会话</h2><p class="hint">首次连接请输入终端显示的会话密钥。</p><form id="unlock-form"><input id="token" type="password" autocomplete="off" placeholder="会话密钥" required><label class="check-row"><input id="remember-browser" type="checkbox"><span>记住此浏览器（30 天）<small>仅在自己信任的设备上启用</small></span></label><button class="primary">连接</button></form><p id="unlock-feedback" class="hint" role="status" aria-live="polite"></p></section>
 <div id="workspace" hidden>
-<div class="notice" id="notice"><span id="busy-dot" aria-hidden="true"></span><div class="notice-copy" role="status" aria-live="polite" aria-atomic="true"><strong id="notice-title">就绪</strong><span id="message">请选择操作。</span></div><button class="plain" id="notice-next" hidden>查看</button></div>
+<div class="notice" id="notice"><span id="busy-dot" aria-hidden="true"></span><div class="notice-copy" role="status" aria-live="polite" aria-atomic="true"><strong id="notice-title">就绪</strong><span id="message">请选择操作。</span></div><button class="plain" id="notice-next" hidden>查看</button><button class="plain" id="skip-restore" hidden>跳过自动登录</button></div>
 <section id="apps-panel" class="tab-panel">
 <div class="section-heading"><h2>我的应用</h2><button class="plain action" id="inventory">刷新列表</button></div>
 <p class="hint tip info" id="app-hint">仅显示已安装且匹配开发描述文件的应用。</p>
 <div id="setup-guide" class="panel" hidden><strong id="setup-title">先连接设备</strong><p id="setup-detail" class="hint"></p><button id="setup-action" class="secondary">前往设置</button></div>
+<section id="pending-refresh" class="panel" hidden><h3>上次续签待核对</h3><p id="pending-refresh-message" class="hint" role="status"></p><div id="pending-profile-list"></div><button id="acknowledge-refresh" class="secondary action" hidden>确认核对</button></section>
 
 <button class="primary action" id="prepare">全部刷新</button>
 <section class="panel" id="refresh-report" hidden role="status" aria-live="polite"><h3 id="refresh-title"></h3><p class="hint" id="refresh-names"></p><p id="refresh-message"></p><progress id="refresh-progress" max="1" value="0"></progress><p class="hint" id="refresh-count-detail"></p><div id="refresh-result-list"></div></section>
 <div id="app-list" class="app-list"></div>
 <div class="section-heading"><h2>安装 IPA</h2></div>
+<section id="pending-installs" class="panel" hidden><h3>上次安装待核对</h3><p id="pending-install-hint" class="hint"></p><div id="pending-install-list"></div><button id="read-install" class="secondary action" hidden>读回设备清单</button></section>
 <section class="panel">
 <label class="file-label">选择原始 IPA<input id="ipa-file" type="file" accept=".ipa"></label>
 <p id="ipa-file-status" class="file-status" role="status" aria-live="polite">选择 .ipa 文件（最大 128 MiB）。</p>
@@ -67,7 +69,6 @@
 <section class="panel">
 <div id="login-box">
 <div id="restore-box" hidden><p class="hint tip info">已保存会话。启动时自动恢复；网络失败时可重试，Apple 会话失效时重新登录。</p><button id="retry-session" class="secondary action">重试连接</button></div>
-<div id="migration-box" hidden><p class="hint tip warn">旧版会话需迁移一次。迁移后不再要求解锁密码；会话由 Linux 私有目录及文件权限保护，不再额外加密。</p><form id="migrate-form"><label>旧版解锁密码<input id="migration-passphrase" type="password" autocomplete="current-password" minlength="12" maxlength="256" required></label><button class="primary action">迁移并恢复登录</button></form></div>
 <form id="login-form">
 <label>Apple ID<input id="email" type="email" required autocomplete="username" autocapitalize="off"></label>
 <label>密码<input id="password" type="password" required autocomplete="current-password"></label>
@@ -89,7 +90,7 @@
 </div>
 <footer>设备通信经 LocalDevVPN；所有操作均在本机执行。请在 Pocket Distro 内置浏览器操作；离开宿主可能导致 iOS 暂停任务。</footer>
 </main>
-<nav id="nav" hidden aria-label="页面导航"><button data-tab="apps" class="active"><span>▦</span>应用</button><button data-tab="certs"><span>◇</span>证书</button><button data-tab="settings"><span>⚙</span>设置</button></nav>
+<nav id="nav" hidden aria-label="页面导航"><button data-tab="apps" class="active"><span>▦</span>应用</button><button data-tab="certs"><span>◇</span>证书</button><button data-tab="settings"><span class="settings-icon" aria-hidden="true"><i></i><i></i><i></i></span>设置</button></nav>
 <div id="otp-modal" class="overlay" hidden><section class="sheet" role="dialog" aria-modal="true" aria-labelledby="otp-title"><div class="handle"></div><h2 id="otp-title">Apple 双重认证</h2><p id="otp-hint">输入受信任设备或短信收到的验证码。</p><p id="otp-feedback" class="file-status" role="status" aria-live="polite" hidden></p><form id="otp-form"><label>验证码<input id="otp-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label><button class="primary">验证</button></form><label>受信任号码<select id="otp-number"></select></label><button class="secondary" id="otp-sms">发送短信</button><button class="secondary" id="otp-devices">发送到受信任设备</button><button class="secondary" id="otp-resend">重新发送</button><button class="plain" id="otp-cancel">取消登录</button></section></div>
 <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><h2 id="confirm-title">确认操作</h2><p id="confirm-message"></p><button type="button" class="primary" id="confirm-accept">确认</button><button type="button" class="secondary" id="confirm-cancel" autofocus>取消</button></dialog>
 </body>

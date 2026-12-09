@@ -67,7 +67,7 @@ impl DeveloperSession {
         ))
     }
 
-    /// Scoped session material for an application-controlled encrypted cache.
+    /// Scoped session material for an application-controlled private cache.
     /// Never log or expose these values in a UI or diagnostics.
     pub fn session_parts(&self) -> (&AppToken, &str) {
         (&self.token, &self.adsid)

@@ -5,6 +5,8 @@ use crate::{Result, device::App, profiles::Profile};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+const REFRESH_LIMIT: usize = 32;
+
 #[derive(Clone, Serialize)]
 pub struct Component {
     pub bundle_id: String,
@@ -96,28 +98,66 @@ pub fn apps(apps: &[App], profiles: &[Profile], udid: &str) -> Vec<ManagedApp> {
     result
 }
 
-pub fn select(
-    apps: &[ManagedApp],
+fn find_app<'a>(apps: &'a [ManagedApp], id: &str, team: &str) -> Result<&'a ManagedApp> {
+    apps.iter()
+        .find(|app| app.id == id && app.team == team)
+        .ok_or_else(|| "应用已变化或不属于当前团队，请刷新列表".into())
+}
+
+pub fn select<'a>(
+    apps: &'a [ManagedApp],
     ids: &[String],
     team: &str,
-) -> Result<(Vec<ManagedApp>, Vec<String>)> {
-    if ids.is_empty() || ids.len() > 32 {
+) -> Result<(Vec<&'a ManagedApp>, Vec<String>)> {
+    if ids.is_empty() || ids.len() > REFRESH_LIMIT {
         return Err("请选择 1–32 个自签应用".into());
     }
     let mut selected = Vec::new();
     let mut components = BTreeSet::new();
     for id in ids.iter().collect::<BTreeSet<_>>() {
-        let app = apps
-            .iter()
-            .find(|a| &a.id == id && a.team == team)
-            .ok_or("应用已变化或不属于当前团队，请刷新列表")?;
+        let app = find_app(apps, id, team)?;
         components.extend(app.components.iter().map(|p| p.bundle_id.clone()));
-        selected.push(app.clone());
+        selected.push(app);
     }
-    if components.is_empty() || components.len() > 32 {
+    if components.is_empty() || components.len() > REFRESH_LIMIT {
         return Err("单次最多处理 32 个 App/扩展描述文件，请分批刷新".into());
     }
     Ok((selected, components.into_iter().collect()))
+}
+
+#[derive(Default)]
+pub struct RefreshBatch {
+    pub app_ids: Vec<String>,
+    pub component_ids: BTreeSet<String>,
+}
+
+pub fn refresh_batches(
+    apps: &[ManagedApp],
+    ids: &[String],
+    team: &str,
+) -> Result<Vec<RefreshBatch>> {
+    let mut batches = Vec::new();
+    let mut batch = RefreshBatch::default();
+    let mut seen = BTreeSet::new();
+    for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+        let app = find_app(apps, id, team)?;
+        let app_components: BTreeSet<_> =
+            app.components.iter().map(|p| p.bundle_id.clone()).collect();
+        if app_components.is_empty() || app_components.len() > REFRESH_LIMIT {
+            return Err(format!("应用 {id} 的描述文件数量超出单批范围（1–32 份）").into());
+        }
+        if batch.app_ids.len() == REFRESH_LIMIT
+            || batch.component_ids.union(&app_components).count() > REFRESH_LIMIT
+        {
+            batches.push(std::mem::take(&mut batch));
+        }
+        batch.app_ids.push(id.clone());
+        batch.component_ids.extend(app_components);
+    }
+    if !batch.app_ids.is_empty() {
+        batches.push(batch);
+    }
+    Ok(batches)
 }
 
 #[cfg(test)]

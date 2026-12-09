@@ -242,12 +242,14 @@ pub fn parse_all(raw: &[Vec<u8>]) -> (Vec<Profile>, usize) {
     let failed = raw.len() - entries.len();
     (entries, failed)
 }
+// An already-present profile must match the downloaded profile byte for byte.
 pub fn check_renewal(
     old: &[&Profile],
     new: &Profile,
     active: &BTreeSet<String>,
     udid: &str,
     now: SystemTime,
+    already_present: bool,
 ) -> Result<()> {
     if old.is_empty()
         || !new.development
@@ -273,7 +275,7 @@ pub fn check_renewal(
         {
             return Err("candidate profile certificate/team/entitlement mismatch; full signing may be required".into());
         }
-        if new.date <= p.date || new.uuid == p.uuid {
+        if !already_present && (new.date <= p.date || new.uuid == p.uuid) {
             return Err("Apple did not issue a newer profile".into());
         }
     }
@@ -358,10 +360,12 @@ pub(crate) mod tests {
         );
         let mut new = from_plist(&d).unwrap();
         let now = SystemTime::UNIX_EPOCH;
-        assert!(check_renewal(&[&old], &new, &old.certs, "UDID", now).is_ok());
-        assert!(check_renewal(&[&old], &new, &BTreeSet::new(), "UDID", now).is_err());
+        assert!(check_renewal(&[&old], &new, &old.certs, "UDID", now, false).is_ok());
+        assert!(check_renewal(&[&old], &old, &old.certs, "UDID", now, false).is_err());
+        assert!(check_renewal(&[&old], &old, &old.certs, "UDID", now, true).is_ok());
+        assert!(check_renewal(&[&old], &old, &BTreeSet::new(), "UDID", now, true).is_err());
         new.entitlements
             .insert("extra".into(), Value::Boolean(true));
-        assert!(check_renewal(&[&old], &new, &old.certs, "UDID", now).is_err());
+        assert!(check_renewal(&[&old], &new, &old.certs, "UDID", now, false).is_err());
     }
 }

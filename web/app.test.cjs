@@ -64,3 +64,50 @@ test('the countdown expires locally while the inventory stays the same', () => {
   assert.equal(label.textContent, '已过期');
   assert.equal(clock.timer, null);
 });
+
+test('a partial readback keeps refresh paused until the user confirms', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    const app = { team: 'TEAM' };
+    state = { paired: true, logged_in: true, inventory_complete: true, selected_team: 'TEAM',
+      pending_refresh: { status: 'waiting' } };
+    let request;
+    let accepted = false;
+    confirmAction = async () => accepted;
+    act = async action => { request = action; };
+    const acknowledge = el('acknowledge-refresh').onclick;
+
+    assert.equal(refreshable(app), false);
+    await acknowledge();
+    assert.equal(request, undefined);
+    state.pending_refresh.status = 'partial';
+    await acknowledge();
+    assert.equal(request, undefined);
+    accepted = true;
+    await acknowledge();
+    assert.equal(request.action, 'inventory');
+    assert.equal(request.acknowledge_partial, true);
+    assert.equal(refreshable(app), false);
+    state.pending_refresh = null;
+    assert.equal(refreshable(app), true);
+  })()`, context);
+});
+
+test('the skip control targets automatic login and preserves the task identifier', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    online = true;
+    state = { task_id: 1, task_kind: 'restore_session', task_request_id: 'manual', busy: true };
+    renderFeedback = () => {};
+    tick = async () => {};
+    let skipped;
+    api = async (path, body, upload, base) => { skipped = {path, base}; };
+    await el('skip-restore').onclick();
+    assert.equal(skipped, undefined);
+
+    state.task_request_id = null;
+    await el('skip-restore').onclick();
+    assert.equal(skipped.path, '/api/restore/skip');
+    assert.equal(skipped.base, 1);
+  })()`, context);
+});

@@ -4,6 +4,7 @@ use isideload::util::storage::SideloadingStorage;
 use ring::rand::{SecureRandom, SystemRandom};
 use rootcause::{Report, prelude::*};
 use std::{
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -13,6 +14,7 @@ use std::{
 /// Share the already-supported local listening socket between Web and CLI.
 /// It is released by the OS even if a shortcut is terminated.
 pub const LOCAL_ENDPOINT: &str = "127.0.0.1:8765";
+const ATOMIC_TEMP_PREFIX: &str = ".tmp-";
 
 pub async fn reserve_instance() -> Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind(LOCAL_ENDPOINT)
@@ -29,6 +31,13 @@ pub fn random_id() -> Result<String> {
         .map_err(|_| "secure randomness unavailable")?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
+fn has_random_suffix(name: &OsStr, prefix: &[u8]) -> bool {
+    name.as_encoded_bytes()
+        .strip_prefix(prefix)
+        .is_some_and(|id| {
+            id.len() == 64 && id.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
 pub fn private_dir(path: &Path) -> Result<()> {
     if !path.exists() {
         fs::DirBuilder::new().mode(0o700).create(path)?;
@@ -42,7 +51,7 @@ pub fn private_dir(path: &Path) -> Result<()> {
 }
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or("missing parent directory")?;
-    let tmp = parent.join(format!(".tmp-{}", random_id()?));
+    let tmp = parent.join(format!("{ATOMIC_TEMP_PREFIX}{}", random_id()?));
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -70,6 +79,19 @@ impl Storage {
     }
     fn path(&self, key: &str) -> PathBuf {
         self.root.join(fingerprint(key.as_bytes()))
+    }
+
+    /// Call while holding the instance socket, so no write is using these files.
+    pub fn remove_stale_writes(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if has_random_suffix(&entry.file_name(), ATOMIC_TEMP_PREFIX.as_bytes())
+                && entry.file_type()?.is_file()
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 }
 impl SideloadingStorage for Storage {
@@ -142,12 +164,7 @@ impl Scratch {
     pub fn remove_stale(root: &Path) -> Result<()> {
         for entry in fs::read_dir(root)? {
             let entry = entry?;
-            let name = entry.file_name();
-            if let Some(id) = name.as_encoded_bytes().strip_prefix(b"work-")
-                && id.len() == 64
-                && id.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                && entry.file_type()?.is_dir()
-            {
+            if has_random_suffix(&entry.file_name(), b"work-") && entry.file_type()?.is_dir() {
                 fs::remove_dir_all(entry.path())?;
             }
         }
