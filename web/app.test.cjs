@@ -53,6 +53,24 @@ test('a lost receipt cannot turn another tab’s IPA upload into success', () =>
   `, context);
 });
 
+test('IPA upload checks and deadline follow the server limits', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    const maxIpa = 512 * 1024 * 1024;
+    updateIpaLimits({ upload_bytes: maxIpa, unpacked_bytes: 2 * 1024 ** 3, upload_timeout_ms: 440000 });
+    assert.equal(fileProblem({ size: maxIpa }, uploads.ipa), '');
+    assert.match(fileProblem({ size: maxIpa + 1 }, uploads.ipa), /512\\.00 MiB/);
+    assert.match(uploads.ipa.hint, /2\\.00 GiB/);
+
+    let timeout;
+    fetchJson = async (_path, _options, value) => { timeout = value; };
+    await api('/api/upload/ipa', {}, true);
+    assert.equal(timeout, 450000);
+    await api('/api/upload/certificate', {}, true);
+    assert.equal(timeout, 120000);
+  })()`, context);
+});
+
 test('the countdown expires locally while the inventory stays the same', () => {
   const { context, label, clock, document } = loadApp();
   label.dataset.expiration = '2027-01-01T01:00:00Z';

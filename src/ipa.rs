@@ -11,8 +11,8 @@ use std::{
 };
 use zip::ZipArchive;
 
-pub const MAX_IPA: u64 = 128 * 1024 * 1024;
-const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
+pub const MAX_IPA: u64 = 512 * 1024 * 1024;
+pub const MAX_UNPACKED: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 20000;
 #[derive(Clone, Serialize)]
 pub struct IpaInfo {
@@ -55,7 +55,7 @@ fn info(d: &Dictionary, extensions: usize) -> Result<IpaInfo> {
 }
 fn zip(path: &Path) -> Result<ZipArchive<fs::File>> {
     if fs::metadata(path)?.len() > MAX_IPA {
-        return Err("IPA exceeds 128 MiB".into());
+        return Err(format!("IPA exceeds {} MiB", MAX_IPA / (1024 * 1024)).into());
     }
     let archive = ZipArchive::new(fs::File::open(path)?)?;
     if archive.len() > MAX_FILES {
@@ -100,7 +100,9 @@ pub fn inspect(path: &Path) -> Result<IpaInfo> {
         }
         total = total.checked_add(e.size()).ok_or("ZIP size overflow")?;
         if total > MAX_UNPACKED {
-            return Err("IPA exceeds extraction limit".into());
+            return Err(
+                format!("IPA exceeds {} MiB unpacked", MAX_UNPACKED / (1024 * 1024)).into(),
+            );
         }
         if is_main_info(&p) {
             if main.is_some() || e.size() > 1024 * 1024 {

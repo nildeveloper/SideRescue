@@ -36,6 +36,7 @@ const CSS: &str = include_str!("../web/style.css");
 const JS: &str = include_str!("../web/app.js");
 const JSON_TIMEOUT: Duration = Duration::from_secs(10);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(110);
+const IPA_UPLOAD_TIMEOUT: Duration = Duration::from_secs(440);
 type WebResponse = Response<Full<Bytes>>;
 
 fn unique_header<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
@@ -269,6 +270,11 @@ impl Web {
             "uptime": self.start.elapsed().as_secs(),
             "mode": "local",
             "anisette_servers": account::ANIS,
+            "ipa_limits": {
+                "upload_bytes": ipa::MAX_IPA,
+                "unpacked_bytes": ipa::MAX_UNPACKED,
+                "upload_timeout_ms": IPA_UPLOAD_TIMEOUT.as_millis(),
+            },
         })
     }
 
@@ -394,17 +400,17 @@ impl Web {
             };
             action.map(Command::Action)
         } else {
-            let (limit, command): (u64, fn(Scratch, PathBuf) -> Command) = match route {
-                "/api/upload/pairing" => (1024 * 1024, Command::Pairing),
-                "/api/upload/certificate" => (1024 * 1024, Command::P12),
-                "/api/upload/ipa" => (ipa::MAX_IPA, Command::Ipa),
-                _ => return fail(404, "not found"),
-            };
+            let (limit, deadline, command): (u64, Duration, fn(Scratch, PathBuf) -> Command) =
+                match route {
+                    "/api/upload/pairing" => (1024 * 1024, UPLOAD_TIMEOUT, Command::Pairing),
+                    "/api/upload/certificate" => (1024 * 1024, UPLOAD_TIMEOUT, Command::P12),
+                    "/api/upload/ipa" => (ipa::MAX_IPA, IPA_UPLOAD_TIMEOUT, Command::Ipa),
+                    _ => return fail(404, "not found"),
+                };
             let Ok(_slot) = self.upload_slot.try_acquire() else {
                 return fail(409, "已有文件正在上传，请稍后重试");
             };
-            let Ok(file) = timeout(UPLOAD_TIMEOUT, upload(headers, body, &self.root, limit)).await
-            else {
+            let Ok(file) = timeout(deadline, upload(headers, body, &self.root, limit)).await else {
                 return body_timed_out();
             };
             file.map(|(scratch, path)| command(scratch, path))

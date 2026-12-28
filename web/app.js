@@ -15,7 +15,7 @@ const labels={pairing:'导入配对文件',certificate:'暂存证书',ipa:'导�
 const uploads={
  pairing:{input:'pairing-file',button:'upload-pairing',limit:1024*1024,hint:'支持 .plist / .mobiledevicepairing（最大 1 MiB）。'},
  certificate:{input:'p12-file',button:'upload-p12',limit:1024*1024,hint:'选择 .p12 / .pfx 文件（最大 1 MiB）。'},
- ipa:{input:'ipa-file',button:'upload-ipa',limit:128*1024*1024,hint:'选择 .ipa 文件（最大 128 MiB）。'}
+ ipa:{input:'ipa-file',button:'upload-ipa',hint:'选择 .ipa 文件。'}
 };
 const fileFeedback={};
 function setText(id,value){const node=el(id),text=String(value??'—');if(node.textContent!==text)node.textContent=text;}
@@ -23,8 +23,17 @@ function show(id,visible){el(id).hidden=!visible;}
 function tip(id,tone){el(id).className='hint tip '+tone;}
 function label(kind){return labels[kind]||'操作';}
 function error(message,kind=null){clientFeedback={tone:'error',title:kind?label(kind)+'未完成':'操作未完成',message,kind};renderFeedback();}
-function fileSize(n){return n>=1024*1024?(n/(1024*1024)).toFixed(2)+' MiB':n>=1024?(n/1024).toFixed(1)+' KiB':n+' B';}
-function fileProblem(file,config){if(!file)return '请先选择文件。';if(!file.size)return '文件为空，请重新选择。';if(file.size>config.limit)return '文件超过大小限制（'+fileSize(config.limit)+'）。';return '';}
+function fileSize(n){
+ if(n>=1024**3)return (n/1024**3).toFixed(2)+' GiB';
+ return n>=1024*1024?(n/(1024*1024)).toFixed(2)+' MiB':n>=1024?(n/1024).toFixed(1)+' KiB':n+' B';
+}
+function fileProblem(file,config){if(!file)return '请先选择文件。';if(!file.size)return '文件为空，请重新选择。';if(config.limit!==undefined&&file.size>config.limit)return '文件超过大小限制（'+fileSize(config.limit)+'）。';return '';}
+function updateIpaLimits(limits){
+ const config=uploads.ipa;
+ config.limit=limits?.upload_bytes;
+ config.timeout=limits?limits.upload_timeout_ms+10000:undefined;
+ config.hint=limits?`选择 .ipa 文件（最大 ${fileSize(limits.upload_bytes)}，解压后最大 ${fileSize(limits.unpacked_bytes)}）。`:'选择 .ipa 文件。';
+}
 function renderFiles(){
  for(const [kind,config] of Object.entries(uploads)){
   const file=el(config.input).files[0],problem=file?fileProblem(file,config):'';
@@ -138,7 +147,8 @@ async function api(path,body,upload=false,base=null,requestId=null){
  if(body!==undefined&&state?.instance_id)headers['X-SideRescue-Instance']=state.instance_id;
  const opts={headers};
  if(body!==undefined){opts.method='POST';headers['Content-Type']=upload?'application/octet-stream':'application/json';opts.body=upload?body:JSON.stringify(body);}
- return fetchJson(path,opts,upload?120000:body!==undefined?20000:8000);
+ const uploadTimeout=path==='/api/upload/ipa'?uploads.ipa.timeout:undefined;
+ return fetchJson(path,opts,upload?(uploadTimeout??120000):body!==undefined?20000:8000);
 }
 // Browser trust is distinct from Apple login and from the per-process key.
 function remembered(){return !!token&&token===readStore('localStorage',BROWSER_KEY);}
@@ -455,6 +465,7 @@ async function poll(force=false){
      clientFeedback=uncertain?{tone:'warn',title:'本地服务已重启',message:'先前任务结果未确认，请核对设备或账户状态，不要直接重试。'}:null;
     }
    const status=next?next.server:await fetchJson('/api/status',{},4000);
+   updateIpaLimits(status.ipa_limits);
    changed('anisette_servers',status.anisette_servers||[],()=>{
      const select=el('anisette'),previous=select.value||readStore('localStorage',ANISETTE_KEY);
      select.replaceChildren();
