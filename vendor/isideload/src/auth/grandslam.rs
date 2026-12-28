@@ -10,6 +10,7 @@ use reqwest::{
 };
 use reqwest_middleware::ClientBuilder as MwClientBuilder;
 use rootcause::prelude::*;
+use tokio::sync::OnceCell;
 use tracing::debug;
 use tracing::warn;
 
@@ -22,31 +23,26 @@ const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
 pub struct GrandSlam {
     pub client: reqwest_middleware::ClientWithMiddleware,
     pub client_info: AnisetteClientInfo,
-    url_bag: Dictionary,
+    url_bag: OnceCell<Dictionary>,
 }
 
 impl GrandSlam {
-    /// Create a new GrandSlam instance
-    ///
-    /// # Arguments
-    /// - `client`: The reqwest client to use for requests
-    pub async fn new(
+    /// Create a client that loads the service URLs on the first lookup.
+    pub fn new(
         client_info: AnisetteClientInfo,
         debug: bool,
         proxy_url: Option<String>,
     ) -> Result<Self, Report> {
         let client =
             Self::build_reqwest_client(debug, proxy_url).context("Failed to build HTTP client")?;
-        let base_headers = Self::base_headers(&client_info, false)?;
-        let url_bag = Self::fetch_url_bag(&client, base_headers).await?;
         Ok(Self {
             client,
             client_info,
-            url_bag,
+            url_bag: OnceCell::new(),
         })
     }
 
-    /// Fetch the URL bag from GrandSlam and cache it
+    /// Fetch the service URL map supplied by Apple.
     pub async fn fetch_url_bag(
         client: &reqwest_middleware::ClientWithMiddleware,
         base_headers: HeaderMap,
@@ -58,6 +54,8 @@ impl GrandSlam {
             .send()
             .await
             .context("Failed to fetch URL Bag")?
+            .error_for_status()
+            .context("Apple returned an error for the URL Bag")?
             .text()
             .await
             .context("Failed to read URL Bag response text")?;
@@ -73,9 +71,14 @@ impl GrandSlam {
         Ok(urls)
     }
 
-    pub fn get_url(&self, key: &str) -> Result<String, Report> {
+    pub async fn get_url(&self, key: &str) -> Result<String, Report> {
         let url = self
             .url_bag
+            .get_or_try_init(|| async {
+                let headers = Self::base_headers(&self.client_info, false)?;
+                Self::fetch_url_bag(&self.client, headers).await
+            })
+            .await?
             .get_string(key)
             .context("Unable to find key in URL bag")?;
         Ok(url)
@@ -286,5 +289,79 @@ impl GrandSlamErrorChecker for Dictionary {
         }
 
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct AppleStub(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl reqwest_middleware::Middleware for AppleStub {
+        async fn handle(
+            &self,
+            request: reqwest::Request,
+            _extensions: &mut http::Extensions,
+            _next: reqwest_middleware::Next<'_>,
+        ) -> reqwest_middleware::Result<reqwest::Response> {
+            if request.url().as_str() != URL_BAG {
+                return Ok(http::Response::new("").into());
+            }
+            let bag = r#"<plist version="1.0"><dict>
+                <key>urls</key><dict>
+                    <key>gsService</key><string>https://gsa.apple.com/example</string>
+                </dict>
+            </dict></plist>"#;
+            let count = self.0.fetch_add(1, Ordering::Relaxed);
+            let (status, body) = match count {
+                0 => (503, "unavailable"),
+                _ => (200, bag),
+            };
+            Ok(http::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap()
+                .into())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn developer_requests_work_without_fetching_the_url_bag() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let client_info = AnisetteClientInfo {
+            client_info: "test".into(),
+            user_agent: "test".into(),
+        };
+        let mut grandslam = GrandSlam::new(client_info, false, None).unwrap();
+        grandslam.client = MwClientBuilder::new(reqwest::Client::new())
+            .with(AppleStub(lookups.clone()))
+            .build();
+
+        grandslam
+            .post("https://developerservices2.apple.com/")
+            .unwrap()
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+
+        assert!(grandslam.get_url("gsService").await.is_err());
+        for _ in 0..2 {
+            assert_eq!(
+                grandslam.get_url("gsService").await.unwrap(),
+                "https://gsa.apple.com/example"
+            );
+        }
+        assert_eq!(lookups.load(Ordering::Relaxed), 2);
     }
 }

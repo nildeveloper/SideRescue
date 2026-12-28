@@ -1,6 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const SESSION_KEY='siderescue-token',BROWSER_KEY='siderescue-browser-v1';
+const ANISETTE_KEY='siderescue-anisette',ANISETTE_URL_KEY='siderescue-anisette-url';
 function readStore(area,key){try{return window[area].getItem(key)||'';}catch{return '';}}
 function writeStore(area,key,value){try{window[area].setItem(key,value);return window[area].getItem(key)===value;}catch{return false;}}
 function removeStore(area,key){try{window[area].removeItem(key);}catch{}}
@@ -368,8 +369,21 @@ function renderTask(s){
  changed('otp',s.otp,()=>{
    show('otp-modal',!!s.otp);if(!s.otp)return;
    show('otp-feedback',false);
-   setText('otp-hint',s.otp.retry?'上次验证未通过，请重新选择方式。':s.otp.sms?'输入短信验证码。':'输入受信任设备验证码，或选择其他方式。');
-   const sel=el('otp-number');sel.replaceChildren();for(const [id,name] of s.otp.options){const o=document.createElement('option');o.value=id;o.textContent=name;sel.append(o);}el('otp-sms').disabled=!s.otp.options.length;el('otp-code').value='';
+   const {unknown,sms,options,selected_number_id,retry}=s.otp;
+   const activeNumber=options.find(([id])=>id===selected_number_id)?.[1];
+   let hint='输入受信任设备验证码，或选择其他方式。';
+   if(unknown)hint='选择一个手机号或受信任设备接收验证码。';
+   else if(sms)hint=activeNumber?`输入发送至 ${activeNumber} 的短信验证码。`:'输入短信验证码。';
+   setText('otp-hint',retry?'上次验证请求未完成。'+hint:hint);
+   show('otp-form',!unknown);
+   show('otp-resend',!unknown);
+   const select=el('otp-number');
+   select.replaceChildren();
+   for(const [id,name] of options){
+    const option=document.createElement('option');option.value=id;option.textContent=name;select.append(option);
+   }
+   if(activeNumber)select.value=String(selected_number_id);
+   el('otp-code').value='';
  });
  observeOperation(s);updateButtons();renderFeedback();
 }
@@ -406,6 +420,11 @@ function setConnection(connected){
  setText('connection',connected?'已连接':'重新连接');
  el('connection').classList.toggle('good',connected);
 }
+function updateAnisetteField(){
+ const custom=el('anisette').value==='custom';
+ show('anisette-custom',custom);
+ el('anisette-url').disabled=!custom;
+}
 async function poll(force=false){
  if(document.hidden||pending||otpPending)return;
  if(pollPromise)return pollPromise;
@@ -437,10 +456,13 @@ async function poll(force=false){
     }
    const status=next?next.server:await fetchJson('/api/status',{},4000);
    changed('anisette_servers',status.anisette_servers||[],()=>{
-     const select=el('anisette'),previous=select.value||readStore('localStorage','siderescue-anisette');
+     const select=el('anisette'),previous=select.value||readStore('localStorage',ANISETTE_KEY);
      select.replaceChildren();
      for(const server of status.anisette_servers||[]){const option=document.createElement('option');option.value=server.url;option.textContent=server.name+' · '+new URL(server.url).hostname;select.append(option);}
+     const custom=document.createElement('option');
+     custom.value='custom';custom.textContent='自定义';select.append(custom);
      if(previous&&[...select.options].some(o=>o.value===previous))select.value=previous;
+     updateAnisetteField();
    });
    setConnection(true);setText('version','v'+status.version);setText('about-version',status.version);setText('uptime',status.uptime+' 秒');
    lastProgress='';unchangedPolls=0;
@@ -466,7 +488,11 @@ el('unlock-form').onsubmit=e=>{
  token=el('token').value.trim();rememberRequested=el('remember-browser').checked;clientFeedback=null;
  el('token').value='';setText('unlock-feedback','正在验证会话…');tick(true);
 };
-el('anisette').onchange=()=>writeStore('localStorage','siderescue-anisette',el('anisette').value);
+el('anisette-url').value=readStore('localStorage',ANISETTE_URL_KEY);
+el('anisette').onchange=()=>{
+ writeStore('localStorage',ANISETTE_KEY,el('anisette').value);
+ updateAnisetteField();
+};
 el('browser-trust-action').onclick=async()=>{
  if(pending||operation||!online||!state||state.busy)return;
  const forget=remembered();
@@ -487,7 +513,31 @@ el('browser-trust-action').onclick=async()=>{
  }catch(e){error(e.message);}
  finally{pending=false;updateButtons();renderFeedback();}
 };
-el('login-form').onsubmit=e=>{e.preventDefault();const pass=el('password').value;el('password').value='';act({action:'login',email:el('email').value.trim(),password:pass,server:el('anisette').value});};
+el('login-form').onsubmit=e=>{
+ e.preventDefault();
+ let server=el('anisette').value;
+ if(server==='custom'){
+  const field=el('anisette-url');
+  const address=field.value.trim();
+  const invalid='请填写 Anisette V3 的 HTTPS 基础地址。';
+  try{
+   const url=new URL(address);
+   server=url.href.replace(/\/+$/,'');
+   if(url.protocol!=='https:'||url.port==='0'||url.username||url.password
+     ||/[?#]/.test(url.href)||/[\s\\]/.test(address)||server.length>2048){
+    throw Error(invalid);
+   }
+  }catch{
+   error(invalid,'login');
+   field.focus();
+   return;
+  }
+  writeStore('localStorage',ANISETTE_URL_KEY,server);
+ }
+ const pass=el('password').value;
+ el('password').value='';
+ act({action:'login',email:el('email').value.trim(),password:pass,server});
+};
 el('inventory').onclick=()=>act({action:'inventory'});
 el('read-install').onclick=()=>act({action:'inventory'});
 el('acknowledge-refresh').onclick=async()=>{

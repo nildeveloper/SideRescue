@@ -22,6 +22,9 @@ pub enum SideloadError {
     #[error("Developer error {0}: {1}")]
     DeveloperError(i64, String),
 
+    #[error("Anisette returned HTTP {0}")]
+    AnisetteHttp(u16),
+
     #[error("Invalid bundle: {0}")]
     InvalidBundle(String),
 

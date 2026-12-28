@@ -108,7 +108,7 @@ mod tests {
     fn sample() -> SessionData {
         SessionData {
             email: "test@example.invalid".into(),
-            server: "https://example.invalid".into(),
+            server: "https://anisette.example.invalid:8443/ani".into(),
             team: Some("TEST".into()),
             token: "synthetic-session-value".into(),
             adsid: "123".into(),
@@ -125,7 +125,9 @@ mod tests {
         assert_eq!(status(&ws), CacheState::Missing);
         save(&ws, &data).unwrap();
         assert_eq!(status(&ws), CacheState::Saved);
-        assert_eq!(load(&ws).unwrap().token, data.token);
+        let saved = load(&ws).unwrap();
+        assert_eq!(saved.token, data.token);
+        assert_eq!(saved.server, data.server);
         let dir = ws.root.join("session");
         let files = std::fs::read_dir(&dir).unwrap();
         let paths: Vec<_> = files.map(|e| e.unwrap().path()).collect();

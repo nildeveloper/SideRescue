@@ -37,6 +37,7 @@ pub struct AppleAccount {
     debug: bool,
     last_error: Option<String>,
     err_429_retries: Option<u32>,
+    login_app_headers: HeaderMap,
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +91,10 @@ pub struct SMSTwoFactorError {
 #[derive(Debug)]
 enum SmsSendOutcome {
     Sent,
-    ActiveChallenge,
+    ActiveChallenge {
+        number_id: u32,
+        numbers: Vec<TrustedNumber>,
+    },
     /// Apple rejected the requested phone number id but supplied the
     /// numbers that are actually valid on the account.
     StaleNumber(Vec<TrustedNumber>),
@@ -166,7 +170,7 @@ impl AppleAccount {
             .await
             .context("Failed to get anisette client info")?;
 
-        let grandslam_client = GrandSlam::new(client_info, debug, proxy_url.clone()).await?;
+        let grandslam_client = GrandSlam::new(client_info, debug, proxy_url)?;
 
         Ok(AppleAccount {
             email: email.to_string(),
@@ -178,7 +182,16 @@ impl AppleAccount {
             trusted_phone_numbers: None,
             last_error: None,
             err_429_retries,
+            login_app_headers: HeaderMap::new(),
         })
+    }
+
+    /// Identify the application in the initial login and proof requests.
+    pub fn set_login_app(&mut self, bundle_id: HeaderValue, name: HeaderValue) {
+        self.login_app_headers
+            .insert("X-Apple-I-Client-Bundle-Id", bundle_id);
+        self.login_app_headers
+            .insert("X-Apple-Client-App-Name", name);
     }
 
     /// Log in to the Apple ID account
@@ -384,7 +397,8 @@ impl AppleAccount {
 
         let request_code_url = self
             .grandslam_client
-            .get_url("trustedDeviceSecondaryAuth")?;
+            .get_url("trustedDeviceSecondaryAuth")
+            .await?;
 
         self.grandslam_client
             .get(&request_code_url)?
@@ -407,7 +421,7 @@ impl AppleAccount {
             .await
             .context("Failed to get anisette data for 2FA")?;
 
-        let submit_code_url = self.grandslam_client.get_url("validateCode")?;
+        let submit_code_url = self.grandslam_client.get_url("validateCode").await?;
 
         let res = self
             .grandslam_client
@@ -463,7 +477,7 @@ impl AppleAccount {
             .await
             .context("Failed to get anisette data for 2FA")?;
 
-        //let request_code_url = self.grandslam_client.get_url("secondaryAuth")?;
+        //let request_code_url = self.grandslam_client.get_url("secondaryAuth").await?;
 
         // self.grandslam_client
         //     .get_sms(&request_code_url)?
@@ -499,15 +513,21 @@ impl AppleAccount {
                 .context("Failed to read SMS 2FA response text")?
         };
 
-        match Self::classify_sms_send_response(status.as_u16(), &text, id)? {
+        let verification_id = match Self::classify_sms_send_response(status.as_u16(), &text)? {
             SmsSendOutcome::Sent => {
                 info!("SMS 2FA request sent");
+                id
             }
-            SmsSendOutcome::ActiveChallenge => {
+            SmsSendOutcome::ActiveChallenge { number_id, numbers } => {
                 info!("SMS 2FA challenge already active, proceeding to verification");
+                self.trusted_phone_numbers = Some(numbers);
+                number_id
             }
             SmsSendOutcome::StaleNumber(numbers) => {
-                warn!("SMS 2FA requested for unknown phone number id {}, Apple reported different trusted numbers", id);
+                warn!(
+                    "SMS 2FA requested for unknown phone number id {}, Apple reported different trusted numbers",
+                    id
+                );
                 if !numbers.is_empty() {
                     self.trusted_phone_numbers = Some(numbers);
                 } else {
@@ -542,9 +562,9 @@ impl AppleAccount {
                     error.message
                 );
             }
-        }
+        };
 
-        Ok(LoginState::NeedsSMS2FAVerification(id))
+        Ok(LoginState::NeedsSMS2FAVerification(verification_id))
     }
 
     async fn verify_sms_2fa(&mut self, code: String, id: u32) -> Result<LoginState, Report> {
@@ -601,11 +621,7 @@ impl AppleAccount {
         Ok(LoginState::NeedsLogin)
     }
 
-    fn classify_sms_send_response(
-        status: u16,
-        text: &str,
-        requested_number_id: u32,
-    ) -> Result<SmsSendOutcome, Report> {
+    fn classify_sms_send_response(status: u16, text: &str) -> Result<SmsSendOutcome, Report> {
         if (200..300).contains(&status) {
             return Ok(SmsSendOutcome::Sent);
         }
@@ -625,18 +641,20 @@ impl AppleAccount {
             && !challenge.security_code.security_code_locked
             && !challenge.security_code.security_code_cooldown
         {
-            if challenge.trusted_phone_number.id == requested_number_id
-                && challenge
-                    .trusted_phone_numbers
-                    .iter()
-                    .any(|number| number.id == requested_number_id)
+            let number_id = challenge.trusted_phone_number.id;
+            if challenge
+                .trusted_phone_numbers
+                .iter()
+                .any(|number| number.id == number_id)
             {
-                return Ok(SmsSendOutcome::ActiveChallenge);
+                // A live challenge can refer to a different trusted number than the request.
+                return Ok(SmsSendOutcome::ActiveChallenge {
+                    number_id,
+                    numbers: challenge.trusted_phone_numbers,
+                });
             }
 
-            return Ok(SmsSendOutcome::StaleNumber(
-                challenge.trusted_phone_numbers,
-            ));
+            return Ok(SmsSendOutcome::StaleNumber(challenge.trusted_phone_numbers));
         }
 
         bail!(
@@ -778,10 +796,10 @@ impl AppleAccount {
             .await
             .context("Failed to get anisette data for login")?;
 
-        let gs_service_url = self.grandslam_client.get_url("gsService")?;
+        let gs_service_url = self.grandslam_client.get_url("gsService").await?;
         debug!("GrandSlam service URL: {}", gs_service_url);
 
-        let cpd = anisette_data.get_client_provided_data();
+        let mut cpd = anisette_data.get_client_provided_data();
 
         let srp_client = srp::Client::<G2048, Sha256>::new_with_options(false);
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
@@ -798,9 +816,9 @@ impl AppleAccount {
                 .resync(&sim)
                 .await
                 .context("Anisette resync failed")?;
-            let fresh_cpd = fresh_anisette.get_client_provided_data();
+            cpd = fresh_anisette.get_client_provided_data();
             raw_response = self
-                .send_init_request(&gs_service_url, &fresh_cpd, &a_pub)
+                .send_init_request(&gs_service_url, &cpd, &a_pub)
                 .await
                 .context("Failed to send resynced init request")?;
         }
@@ -866,15 +884,15 @@ impl AppleAccount {
 
         debug!("Sending proof login request");
 
-        let mut close_headers = HeaderMap::new();
-        close_headers.insert("Connection", HeaderValue::from_static("close"));
+        let mut proof_headers = self.login_app_headers.clone();
+        proof_headers.insert("Connection", HeaderValue::from_static("close"));
 
         let response2 = self
             .grandslam_client
             .plist_request(
                 &gs_service_url,
                 &req2,
-                Some(close_headers),
+                Some(proof_headers),
                 self.err_429_retries,
             )
             .await
@@ -983,7 +1001,7 @@ impl AppleAccount {
             .into_bytes()
             .to_vec();
 
-        let gs_service_url = self.grandslam_client.get_url("gsService")?;
+        let gs_service_url = self.grandslam_client.get_url("gsService").await?;
         let cpd = anisette_data.get_client_provided_data();
 
         let request = plist!(dict {
@@ -1077,7 +1095,12 @@ impl AppleAccount {
 
         Ok(self
             .grandslam_client
-            .plist_request(gs_service_url, &req1, None, self.err_429_retries)
+            .plist_request(
+                gs_service_url,
+                &req1,
+                Some(self.login_app_headers.clone()),
+                self.err_429_retries,
+            )
             .await
             .context("Failed to send initial login request")?)
     }
@@ -1179,5 +1202,44 @@ fn censor_email(email: &str) -> String {
         }
     } else {
         "***".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sms_verification_uses_the_trusted_number_in_the_live_challenge() {
+        let number = serde_json::json!({
+            "id": 2,
+            "numberWithDialCode": "+••12",
+            "lastTwoDigits": "12",
+            "pushMode": "sms"
+        });
+        let mut challenge = serde_json::json!({
+            "mode": "sms",
+            "type": "verification",
+            "authenticationType": "hsa2",
+            "trustedPhoneNumbers": [number.clone()],
+            "trustedPhoneNumber": number,
+            "securityCode": {
+                "length": 6,
+                "tooManyCodesSent": false,
+                "tooManyCodesValidated": false,
+                "securityCodeLocked": false,
+                "securityCodeCooldown": false
+            }
+        });
+        let outcome =
+            AppleAccount::classify_sms_send_response(412, &challenge.to_string()).unwrap();
+        let SmsSendOutcome::ActiveChallenge { number_id, numbers } = outcome else {
+            panic!("expected an active SMS challenge");
+        };
+        assert_eq!(number_id, numbers[0].id);
+        assert_eq!(number_id, 2);
+
+        challenge["securityCode"]["securityCodeLocked"] = serde_json::json!(true);
+        assert!(AppleAccount::classify_sms_send_response(412, &challenge.to_string()).is_err());
     }
 }

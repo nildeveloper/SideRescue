@@ -191,7 +191,7 @@ version = "1.54"
 
 [dependencies.tokio-tungstenite]
 version = "0.30.0"
-features = ["rustls-tls-webpki-roots"]
+features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"]
 optional = true
 
 [dependencies.tracing]

@@ -24,6 +24,7 @@ function loadApp() {
   const context = vm.createContext({
     assert,
     document,
+    URL,
     location: { hash: '' },
     window: { addEventListener() {} },
     Date: class extends Date { static now() { return clock.now; } },
@@ -110,4 +111,40 @@ test('the skip control targets automatic login and preserves the task identifier
     assert.equal(skipped.path, '/api/restore/skip');
     assert.equal(skipped.base, 1);
   })()`, context);
+});
+
+test('the login form submits and remembers its custom Anisette URL', () => {
+  const { context } = loadApp();
+  vm.runInContext(`
+    const stored = new Map();
+    window.localStorage = {getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value)};
+    const selection = el('anisette'), field = el('anisette-url');
+    const submitLogin = () => el('login-form').onsubmit({preventDefault() {}});
+    let request;
+    act = payload => { request = payload; };
+    renderFeedback = () => {};
+    field.focus = () => {};
+
+    selection.value = 'custom';
+    selection.onchange();
+    assert.equal(el('anisette-custom').hidden, false);
+    assert.equal(field.disabled, false);
+    el('password').value = 'synthetic';
+    field.value = 'http://anisette.example.invalid';
+    submitLogin();
+    assert.equal(request, undefined);
+    assert.equal(el('password').value, 'synthetic');
+
+    field.value = 'https://anisette.example.invalid:8443/v3-proxy/';
+    submitLogin();
+    assert.equal(request.server, 'https://anisette.example.invalid:8443/v3-proxy');
+    assert.equal(stored.get(ANISETTE_URL_KEY), request.server);
+
+    selection.value = 'https://ani.iloader.app';
+    selection.onchange();
+    assert.equal(el('anisette-custom').hidden, true);
+    assert.equal(field.disabled, true);
+    submitLogin();
+    assert.equal(request.server, selection.value);
+  `, context);
 });

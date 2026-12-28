@@ -81,6 +81,17 @@ impl RemoteV3AnisetteProvider {
         let client = ClientBuilder::new();
         #[cfg(not(feature = "wasm"))]
         let client = client
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|url| url.origin() == attempt.url().origin())
+                {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                } else {
+                    attempt.error("Anisette redirected to a different server origin")
+                }
+            }))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30));
         let builder = MwClientBuilder::new(client.build()?);
@@ -295,15 +306,21 @@ impl RemoteV3AnisetteProvider {
         url: &str,
         proxy_url: Option<&str>,
     ) -> Result<(), Report> {
-        let start_provisioning = gs.get_url("midStartProvisioning")?;
-        let end_provisioning = gs.get_url("midFinishProvisioning")?;
+        let start_provisioning = gs.get_url("midStartProvisioning").await?;
+        let end_provisioning = gs.get_url("midFinishProvisioning").await?;
 
-        let websocket_url = format!("{}/v3/provisioning_session", url)
-            .replace("https://", "wss://")
-            .replace("http://", "ws://");
+        let mut websocket_url = reqwest::Url::parse(&format!("{url}/v3/provisioning_session"))?;
+        let scheme = match websocket_url.scheme() {
+            "https" => "wss",
+            "http" => "ws",
+            _ => bail!("Invalid Anisette provisioning URL"),
+        };
+        websocket_url
+            .set_scheme(scheme)
+            .map_err(|_| report!("Invalid Anisette provisioning scheme"))?;
 
         debug!("Starting provisioning at {}", websocket_url);
-        let mut ws = AppWebSocket::connect(&websocket_url, proxy_url)
+        let mut ws = AppWebSocket::connect(websocket_url.as_str(), proxy_url)
             .await
             .context("Failed to connect to provisioning socket")?;
 

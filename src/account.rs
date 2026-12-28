@@ -6,7 +6,7 @@ use crate::{
 };
 use isideload::{
     SideloadError,
-    anisette::remote_v3::RemoteV3AnisetteProvider,
+    anisette::remote_v3::{DEFAULT_ANISETTE_V3_URL, RemoteV3AnisetteProvider},
     auth::apple_account::{
         AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
     },
@@ -51,12 +51,12 @@ pub struct AnisetteServer {
 }
 pub const ANIS: &[AnisetteServer] = &[
     AnisetteServer {
-        name: "SideStore (New)",
-        url: "https://new.ani.sidestore.io",
+        name: "iLoader",
+        url: DEFAULT_ANISETTE_V3_URL,
     },
     AnisetteServer {
-        name: "iLoader",
-        url: "https://ani.iloader.app",
+        name: "SideStore (New)",
+        url: "https://new.ani.sidestore.io",
     },
     AnisetteServer {
         name: "jkcoxson (Mac)",
@@ -95,63 +95,117 @@ pub const ANIS: &[AnisetteServer] = &[
         url: "https://anisette.wedotstud.io",
     },
 ];
-fn supported_anisette(url: &str) -> bool {
-    ANIS.iter().any(|server| server.url == url)
+fn normalize_anisette_url(address: &str) -> Result<String> {
+    let invalid = "请填写 Anisette V3 的 HTTPS 基础地址，例如 https://anisette.example.com";
+    let address = address.trim();
+    if address.len() > 2048
+        || address.contains('\\')
+        || address.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid.into());
+    }
+    let url = reqwest::Url::parse(address).map_err(|_| invalid)?;
+    if url.scheme() != "https"
+        || !url.has_host()
+        || url.port() == Some(0)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid.into());
+    }
+    let normalized = url.as_str().trim_end_matches('/');
+    if normalized.len() > 2048 {
+        return Err(invalid.into());
+    }
+    Ok(normalized.to_owned())
 }
 
 pub fn safe_error(stage: &str, e: Report) -> Box<dyn std::error::Error + Send + Sync> {
-    for report in e.iter_reports() {
-        if let Some(
-            SideloadError::AuthWithMessage(code, _) | SideloadError::DeveloperError(code, _),
-        ) = report.downcast_current_context::<SideloadError>()
-        {
-            return format!("{stage} (Apple error {code})").into();
-        }
+    if let Some(code) = apple_error_code(&e) {
+        let hint = match code {
+            -20970 => "Apple 未接受登录请求，请核对 Apple ID 后再试。",
+            -29004 => "Apple 未通过当前登录环境校验，请检查 Anisette 服务状态。",
+            -20209 => "Apple 已限制登录，请先检查 Apple 账户状态。",
+            _ => return format!("{stage} (Apple error {code})").into(),
+        };
+        return format!("{stage}（Apple 错误 {code}）。{hint}").into();
+    }
+    if let Some(reason) = request_error_reason(&e, false) {
+        return format!("{stage}。{reason}。").into();
     }
     format!("{stage} failed; check network, account, and selected team").into()
 }
 
-fn session_validation_error(e: Report) -> Box<dyn std::error::Error + Send + Sync> {
-    // Use only typed errors, HTTP status, and the service name. Error strings
-    // and request URLs can contain account information.
-    let reason = e.iter_reports().find_map(|report| {
-        if let Some(
-            SideloadError::AuthWithMessage(code, _) | SideloadError::DeveloperError(code, _),
-        ) = report.downcast_current_context::<SideloadError>()
-        {
-            return Some(format!(
-                "Apple 返回会话验证错误（代码 {code}），请重新登录 Apple ID"
-            ));
+fn apple_error_code(e: &Report) -> Option<i64> {
+    e.iter_reports().find_map(|report| {
+        match report.downcast_current_context::<SideloadError>()? {
+            SideloadError::AuthWithMessage(code, _) | SideloadError::DeveloperError(code, _) => {
+                Some(*code)
+            }
+            _ => None,
         }
+    })
+}
 
-        let error = report
-            .downcast_current_context::<reqwest::Error>()
-            .or_else(|| {
-                match report.downcast_current_context::<reqwest_middleware::Error>()? {
-                    reqwest_middleware::Error::Reqwest(error) => Some(error),
-                    reqwest_middleware::Error::Middleware(_) => None,
-                }
-            })?;
-        let service = match error.url() {
-            Some(url) if apple_url(url) => "Apple",
-            Some(_) => "Anisette",
-            None => "会话验证服务",
-        };
-        Some(match error.status().map(|status| status.as_u16()) {
-            Some(code @ (401 | 403)) if service == "Apple" => {
-                format!("Apple 拒绝验证会话（HTTP {code}），请重新登录 Apple ID")
-            }
-            Some(code) => format!("{service} 返回 HTTP {code}，请稍后重试连接"),
-            None if error.is_timeout() => format!("等待 {service} 响应超时，请重试连接"),
-            None if error.is_request() || error.is_body() => {
-                format!("与 {service} 的请求未完成，请检查网络后重试连接")
-            }
-            None => return None,
-        })
-    });
-    let reason = reason.unwrap_or_else(|| {
-        "Apple 会话验证失败，请重试连接。若持续失败，请重新登录 Apple ID".into()
-    });
+fn request_error_reason(e: &Report, restoring: bool) -> Option<String> {
+    // Keep HTTP diagnostics limited to the service, status, and error kind.
+    if let Some(status) = e.iter_reports().find_map(|report| {
+        if let SideloadError::AnisetteHttp(status) =
+            report.downcast_current_context::<SideloadError>()?
+        {
+            Some(*status)
+        } else {
+            None
+        }
+    }) {
+        return Some(http_error_reason("Anisette", status, restoring));
+    }
+    let error = e.iter_reports().find_map(|report| {
+        if let Some(error) = report.downcast_current_context::<reqwest::Error>() {
+            return Some(error);
+        }
+        match report.downcast_current_context::<reqwest_middleware::Error>()? {
+            reqwest_middleware::Error::Reqwest(error) => Some(error),
+            reqwest_middleware::Error::Middleware(_) => None,
+        }
+    })?;
+    let service = match error.url() {
+        Some(url) if apple_url(url) => "Apple",
+        Some(_) => "Anisette",
+        None => "登录服务",
+    };
+    Some(match error.status().map(|status| status.as_u16()) {
+        Some(status) => http_error_reason(service, status, restoring),
+        None if error.is_timeout() => format!("等待 {service} 响应超时，请重试连接"),
+        None if error.is_request() || error.is_body() => {
+            format!("与 {service} 的请求未完成，请检查网络后重试连接")
+        }
+        None => return None,
+    })
+}
+
+fn http_error_reason(service: &str, status: u16, restoring: bool) -> String {
+    match status {
+        401 | 403 if restoring && service == "Apple" => {
+            format!("Apple 拒绝验证会话（HTTP {status}），请重新登录 Apple ID")
+        }
+        429 => format!("{service} 返回 HTTP 429，请等待后再试"),
+        500..=599 if !restoring && service == "Anisette" => {
+            format!("Anisette 返回 HTTP {status}，可切换登录页上的 Anisette 服务后重试")
+        }
+        _ => format!("{service} 返回 HTTP {status}，请稍后重试连接"),
+    }
+}
+
+fn session_validation_error(e: Report) -> Box<dyn std::error::Error + Send + Sync> {
+    let reason = apple_error_code(&e)
+        .map(|code| format!("Apple 返回会话验证错误（代码 {code}），请重新登录 Apple ID"))
+        .or_else(|| request_error_reason(&e, true))
+        .unwrap_or_else(|| {
+            "Apple 会话验证失败，请重试连接。若持续失败，请重新登录 Apple ID".into()
+        });
     format!("{reason}。已保留本地会话。").into()
 }
 
@@ -326,9 +380,7 @@ impl Account {
         server: String,
         callback: impl isideload::util::callbacks::TwoFactorCallback,
     ) -> Result<Self> {
-        if !supported_anisette(&server) {
-            return Err("unsupported anisette endpoint".into());
-        }
+        let server = normalize_anisette_url(&server)?;
         if email.len() > 254
             || !email.contains('@')
             || email.chars().any(char::is_control)
@@ -368,9 +420,6 @@ impl Account {
     }
     // Reuse the same guarded client for fresh authentication and restoration.
     async fn build_apple(ws: &Workspace, email: &str, server: &str) -> Result<AppleAccount> {
-        if !supported_anisette(server) {
-            return Err("unsupported anisette endpoint".into());
-        }
         let namespace = format!("anisette-{}", profiles::fingerprint(server.as_bytes()));
         let provider = RemoteV3AnisetteProvider::new(
             server,
@@ -378,9 +427,11 @@ impl Account {
             "0".into(),
         )
         .map_err(|e| safe_error("Anisette setup", e))?;
+        // Normalize the name sent to Apple while retaining the existing signing storage key.
+        let login_email = email.trim().to_lowercase();
         let mut apple = tokio::time::timeout(
             Duration::from_secs(90),
-            AppleAccount::builder(email)
+            AppleAccount::builder(&login_email)
                 .danger_debug(false)
                 .err_429_retries(None)
                 .anisette_provider(provider)
@@ -389,6 +440,10 @@ impl Account {
         .await
         .map_err(|_| "Apple setup timeout")?
         .map_err(|e| safe_error("Apple setup", e))?;
+        apple.set_login_app(
+            reqwest::header::HeaderValue::from_static("io.github.nildeveloper.siderescue"),
+            reqwest::header::HeaderValue::from_static("SideRescue"),
+        );
         let gs = Arc::get_mut(&mut apple.grandslam_client).ok_or("unable to guard Apple client")?;
         gs.client = reqwest_middleware::ClientBuilder::new(
             reqwest::Client::builder()
@@ -429,13 +484,14 @@ impl Account {
             || data.email.chars().any(char::is_control)
             || data.token.is_empty()
             || data.adsid.is_empty()
-            || !supported_anisette(&data.server)
         {
             return Err("已保存的会话信息无效，请重新登录".into());
         }
+        let server = normalize_anisette_url(&data.server)
+            .map_err(|_| "已保存的 Anisette 地址无效，请重新登录")?;
         progress(format!("本地会话已读取（{load_ms} ms），正在连接 Apple…"));
         let init = std::time::Instant::now();
-        let apple = Self::build_apple(ws, &data.email, &data.server).await?;
+        let apple = Self::build_apple(ws, &data.email, &server).await?;
         let init_ms = init.elapsed().as_millis();
         let mut dev = DeveloperSession::new(
             AppToken {
@@ -475,7 +531,7 @@ impl Account {
             dev,
             teams,
             email: data.email.clone(),
-            server: data.server.clone(),
+            server,
             selected,
         })
     }
@@ -769,6 +825,7 @@ pub struct TwoFactorView {
     pub unknown: bool,
     pub sms: bool,
     pub options: Vec<(u32, String)>,
+    pub selected_number_id: Option<u32>,
     pub retry: bool,
 }
 impl From<&TwoFactorCallbackParams> for TwoFactorView {
@@ -781,6 +838,7 @@ impl From<&TwoFactorCallbackParams> for TwoFactorView {
                 .iter()
                 .map(|n| (n.id, format!("••{}", n.last_two_digits)))
                 .collect(),
+            selected_number_id: p.selected_number_id,
             retry: p.last_error.is_some(),
         }
     }
@@ -857,6 +915,23 @@ mod tests {
     }
 
     #[test]
+    fn login_errors_distinguish_apple_rejection_from_provider_outage() {
+        let apple = rootcause::report!(SideloadError::AuthWithMessage(
+            -20970,
+            "synthetic-secret".into()
+        ));
+        let message = safe_error("Apple 登录", apple.into()).to_string();
+        assert!(message.contains("-20970"));
+        assert!(message.contains("核对 Apple ID"));
+        assert!(!message.contains("synthetic-secret"));
+
+        let provider = rootcause::report!(SideloadError::AnisetteHttp(503));
+        let message = safe_error("Apple 登录", provider.into()).to_string();
+        assert!(message.contains("Anisette 返回 HTTP 503"));
+        assert!(message.contains("切换登录页上的 Anisette 服务"));
+    }
+
+    #[test]
     fn restrict_apple_destinations() {
         for u in [
             "http://apple.com/",
@@ -883,14 +958,31 @@ mod tests {
             assert_eq!(url.path(), "/");
             assert!(url.query().is_none() && url.fragment().is_none());
             assert!(urls.insert(server.url));
-            assert!(supported_anisette(server.url));
+            assert_eq!(normalize_anisette_url(server.url).unwrap(), server.url);
         }
-        assert!(!supported_anisette("http://new.ani.sidestore.io"));
-        assert!(!supported_anisette(
-            "https://new.ani.sidestore.io.evil.example"
-        ));
-        assert!(!supported_anisette("https://example.invalid"));
-        assert_eq!(ANIS[0].url, "https://new.ani.sidestore.io");
+        assert_eq!(ANIS[0].url, "https://ani.iloader.app");
+    }
+
+    #[test]
+    fn custom_anisette_base_url_keeps_the_host_port_and_path() {
+        assert_eq!(
+            normalize_anisette_url(" https://Ani.Example.invalid:443/ ").unwrap(),
+            "https://ani.example.invalid"
+        );
+        assert_eq!(
+            normalize_anisette_url("https://[::1]:8443/anisette/").unwrap(),
+            "https://[::1]:8443/anisette"
+        );
+        for invalid in [
+            "http://ani.example.invalid",
+            "https://user:password@ani.example.invalid",
+            "https://ani.example.invalid?token=synthetic",
+            "https://ani.example.invalid#section",
+            "https://ani.example.invalid:0",
+            "https://ani.example.invalid/a\\b",
+        ] {
+            assert!(normalize_anisette_url(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

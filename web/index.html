@@ -74,6 +74,7 @@
 <label>Apple ID<input id="email" type="email" required autocomplete="username" autocapitalize="off"></label>
 <label>密码<input id="password" type="password" required autocomplete="current-password"></label>
 <label>Anisette<select id="anisette" required><option value="">正在获取内置服务器列表…</option></select></label>
+<label id="anisette-custom" hidden>自定义 Anisette V3 地址<input id="anisette-url" type="url" placeholder="https://anisette.example.com" maxlength="2048" autocapitalize="off" spellcheck="false" required disabled></label>
 <p class="hint tip info">登录后自动保存开发者会话，重启时自动验证。仅受 Linux 私有文件权限保护；密码和验证码不保存。请勿共享运行目录。</p>
 <button class="primary action">登录 Apple ID</button>
 </form>
