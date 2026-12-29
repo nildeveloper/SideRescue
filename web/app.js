@@ -283,22 +283,39 @@ function renderPendingRefresh(pending){
  for(const [id,verified] of Object.entries(pending.profiles||{}))list.append(row(id,null,verified?'已读回':'待确认'));
 }
 function installPending(s){return s.pending_installs?.some(p=>p.bundle_id===s.signed?.bundle_id);}
+async function confirmInstall(signed,retry=false){
+ const message=signed.bundle_id+'\n'+
+  (retry?'请确认 iPhone 上的上次安装已经结束。将清理设备暂存并使用当前签名包重试。\n':'')+
+  '如果应用已存在，将尝试兼容的覆盖安装。'+
+  (signed.extension_mode==='remove'?'\n本次安装包已省略扩展，相关功能会随替换移除。':'');
+ if(await confirmAction(retry?'重试安装应用':'安装应用',message,retry?'清理并重试':'安装')){
+  await act({action:'install',id:signed.id,confirm:true,retry});
+ }
+}
 function renderPendingInstalls(s){
  const installs=s.pending_installs||[];
  show('pending-installs',installs.length>0);
  if(!installs.length)return;
  show('read-install',!s.inventory_complete);
- setText('pending-install-hint',s.inventory_complete?'请在 iPhone 确认安装已经结束，再清理暂存。':'先读回设备清单，核对安装结果。');
+ setText('pending-install-hint',s.inventory_complete?'请在 iPhone 确认上次安装已经结束。':'先读回设备清单，核对安装结果。');
  const list=el('pending-install-list');list.replaceChildren();
  for(const install of installs){
   const detail=s.inventory_complete?(install.version===null?'设备清单无此 App':'设备版本 '+install.version):null;
   const item=row(install.bundle_id,detail);
   if(s.inventory_complete){
-   const button=document.createElement('button');button.className='secondary action';button.textContent='确认并清理';
+   const signed=s.signed?.bundle_id===install.bundle_id?s.signed:null;
+   const actions=document.createElement('div');actions.className='install-actions';
+   if(signed){
+    const retry=document.createElement('button');retry.className='primary action';retry.textContent='清理并重试安装';
+    retry.onclick=()=>confirmInstall(signed,true);
+    actions.append(retry);
+   }
+   const button=document.createElement('button');button.className='secondary action';button.textContent=signed?'仅清理暂存':'确认并清理';
    button.onclick=async()=>{
     if(await confirmAction('清理安装暂存',install.bundle_id+'\n请确认 iPhone 上的安装已经结束。','确认并清理'))await act({action:'acknowledge_install',bundle_id:install.bundle_id,confirm:true});
    };
-   item.append(button);
+   actions.append(button);
+   item.append(actions);
   }
   list.append(item);
  }
@@ -349,7 +366,7 @@ function render(s){
  setText('profile-hint',s.profile_parse_failures?'存在未解析描述文件；保守续签将停止。':'只读历史清单，不等同于实际签名有效期。');
  tip('profile-hint',s.profile_parse_failures?'warn':'info');
  changed('pending-refresh',s.pending_refresh,()=>renderPendingRefresh(s.pending_refresh));
- changed('pending-installs',[s.pending_installs,s.inventory_complete],()=>renderPendingInstalls(s));
+ changed('pending-installs',[s.pending_installs,s.inventory_complete,s.signed?.id],()=>renderPendingInstalls(s));
  changed('apps',[s.managed_apps,s.selected_team,s.logged_in,s.inventory_complete,s.profile_parse_failures,!!s.pending_refresh,s.refresh_report?.status,s.refresh_report?.id],renderApps);
  updateAppCountdowns();
  changed('profiles',s.profiles,renderProfiles);
@@ -381,7 +398,8 @@ function render(s){
  setText('shared-profile-status',s.shared_profile?.message||'检查当前团队的通配描述文件是否授权此 IPA。');
  show('signed',!!s.signed);changed('signed',s.signed,()=>{const l=el('signed-info');l.replaceChildren();if(s.signed){l.append(row(s.signed.bundle_id,'签名描述文件 '+s.signed.profiles.length));for(const p of s.signed.profiles)l.append(row(p.bundle_id,'有效期',date(p.expiration)));}});
  show('install-hint',installPending(s));
- setText('install-hint','请先在上方核对这款 App 的安装结果并清理暂存。');
+ setText('install-hint',s.inventory_complete?'可在上方清理暂存并重试安装。':'请先在上方读回设备清单，核对这款 App 的安装结果。');
+ setText('install',s.task_kind==='install'&&s.error?'重试安装':'确认安装到设备');
  renderBrowserTrust();
  renderTask(s);
 }
@@ -623,12 +641,10 @@ el('sign').onclick=async()=>{
   await act({action:'sign',expected_id:id,confirm:true,embed_private_key,extension_mode});
  }
 };
-el('install').onclick=async()=>{
+el('install').onclick=()=>{
  const signed=state?.signed;
  if(!signed||installPending(state))return;
- const message=signed.bundle_id+'\n如果应用已存在，将尝试兼容的覆盖安装。'+
-  (signed.extension_mode==='remove'?'\n本次安装包已省略扩展，相关功能会随替换移除。':'');
- if(await confirmAction('安装应用',message,'安装'))await act({action:'install',id:signed.id,confirm:true});
+ return confirmInstall(signed);
 };
 el('discard').onclick=()=>act({action:'discard_signed'});
 async function otp(action,extra={}){

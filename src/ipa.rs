@@ -5,17 +5,62 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
-use zip::ZipArchive;
+use zip::{CompressionMethod, ZipArchive, read::ZipFileEntry};
 
 pub const MAX_IPA: u64 = 512 * 1024 * 1024;
 pub const MAX_UNPACKED: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 20000;
 const MAX_INFO_PLIST: u64 = 1024 * 1024;
 const EXTRACT_CHUNK: u64 = 4 * 1024 * 1024;
+const ZIP_BUFFER: usize = 128 * 1024;
+
+pub struct Archive {
+    zip: ZipArchive<ZipReader>,
+    entries: Vec<(usize, PathBuf)>,
+    app: PathBuf,
+}
+
+struct ZipReader {
+    reader: BufReader<fs::File>,
+    position: u64,
+}
+
+impl Read for ZipReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let length = self.reader.read(output)?;
+        self.position += length as u64;
+        Ok(length)
+    }
+}
+
+impl Seek for ZipReader {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        // ZIP seeks from each local header to its payload. Keep nearby seeks in the buffer.
+        let relative = match from {
+            SeekFrom::Start(position) => {
+                i64::try_from(i128::from(position) - i128::from(self.position))
+                    .ok()
+                    .map(|offset| (offset, position))
+            }
+            SeekFrom::Current(offset) => self
+                .position
+                .checked_add_signed(offset)
+                .map(|position| (offset, position)),
+            SeekFrom::End(_) => None,
+        };
+        if let Some((offset, position)) = relative {
+            self.reader.seek_relative(offset)?;
+            self.position = position;
+        } else {
+            self.position = self.reader.seek(from)?;
+        }
+        Ok(self.position)
+    }
+}
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,28 +110,28 @@ fn info(d: &Dictionary, extensions: usize) -> Result<IpaInfo> {
         extensions,
     })
 }
-fn zip(path: &Path) -> Result<ZipArchive<fs::File>> {
-    if fs::metadata(path)?.len() > MAX_IPA {
-        return Err(format!("IPA exceeds {} MiB", MAX_IPA / (1024 * 1024)).into());
-    }
-    let archive = ZipArchive::new(fs::File::open(path)?)?;
-    if archive.len() > MAX_FILES {
-        return Err("IPA exceeds file count limit".into());
-    }
-    Ok(archive)
-}
 fn is_main_info(path: &Path) -> bool {
-    let parts = path.iter().collect::<Vec<_>>();
-    parts.len() == 3
-        && parts[0] == "Payload"
-        && parts[1].to_string_lossy().ends_with(".app")
-        && parts[2] == "Info.plist"
+    let mut parts = path.iter();
+    parts.next().is_some_and(|p| p == "Payload")
+        && parts
+            .next()
+            .is_some_and(|p| p.as_encoded_bytes().ends_with(b".app"))
+        && parts.next().is_some_and(|p| p == "Info.plist")
+        && parts.next().is_none()
 }
 fn checked_entry(
-    entry: &zip::read::ZipFile<'_, fs::File>,
+    entry: &ZipFileEntry<'_>,
     names: &mut BTreeSet<PathBuf>,
     unpacked: &mut u64,
 ) -> Result<PathBuf> {
+    if entry.encrypted()
+        || !matches!(
+            entry.compression(),
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        )
+    {
+        return Err("unsupported ZIP compression or encryption".into());
+    }
     let p = entry.enclosed_name().ok_or("unsafe ZIP path")?;
     if p.as_os_str().is_empty()
         || p.to_string_lossy().contains('\\')
@@ -111,90 +156,120 @@ fn checked_entry(
     }
     Ok(p)
 }
-pub fn inspect(path: &Path) -> Result<IpaInfo> {
-    let mut z = zip(path)?;
+pub fn inspect(path: &Path) -> Result<(Archive, IpaInfo)> {
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_IPA {
+        return Err(format!("IPA exceeds {} MiB", MAX_IPA / (1024 * 1024)).into());
+    }
+    let mut zip = ZipArchive::new(ZipReader {
+        reader: BufReader::with_capacity(ZIP_BUFFER, file),
+        position: 0,
+    })?;
+    if zip.metadata().has_duplicate_names() {
+        return Err("duplicate ZIP entry".into());
+    }
+    if zip.len() > MAX_FILES {
+        return Err("IPA exceeds file count limit".into());
+    }
+    let mut entries = Vec::new();
     let mut main = None;
     let mut extensions = 0;
     let mut total = 0u64;
     let mut names = BTreeSet::new();
-    for i in 0..z.len() {
-        let mut e = z.by_index(i)?;
+    for i in 0..zip.len() {
+        let e = zip.by_index_data(i)?;
         let p = checked_entry(&e, &mut names, &mut total)?;
+        if !p.starts_with("Payload") {
+            continue;
+        }
         if is_main_info(&p) {
-            if main.is_some() || e.size() > MAX_INFO_PLIST {
+            if main.is_some() || e.is_dir() || e.size() > MAX_INFO_PLIST {
                 return Err("ambiguous or oversized main Info.plist".into());
             }
-            let mut data = Vec::new();
-            e.by_ref().take(MAX_INFO_PLIST + 1).read_to_end(&mut data)?;
-            if data.len() as u64 > MAX_INFO_PLIST {
-                return Err("oversized Info.plist".into());
-            }
-            main = Some(plist::from_bytes::<Dictionary>(&data)?);
-        } else if p.starts_with("Payload")
-            && p.file_name().is_some_and(|n| n == "Info.plist")
+            main = Some((
+                i,
+                p.parent().ok_or("missing main app directory")?.to_owned(),
+            ));
+        } else if p.file_name().is_some_and(|n| n == "Info.plist")
             && p.parent()
                 .and_then(Path::extension)
                 .is_some_and(|e| e == "appex")
         {
             extensions += 1;
         }
+        entries.push((i, p));
     }
-    info(&main.ok_or("IPA has no main app")?, extensions)
+    let (index, app) = main.ok_or("IPA has no main app")?;
+    let mut data = Vec::new();
+    zip.by_index(index)?
+        .take(MAX_INFO_PLIST + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_INFO_PLIST {
+        return Err("oversized Info.plist".into());
+    }
+    let info = info(&plist::from_bytes(&data)?, extensions)?;
+    Ok((Archive { zip, entries, app }, info))
 }
-pub fn extract(path: &Path, root: &Path, mut progress: impl FnMut(u64)) -> Result<PathBuf> {
-    let mut z = zip(path)?;
-    let mut main = None;
-    let mut names = BTreeSet::new();
-    let mut unpacked = 0;
-    let mut written = 0;
-    let mut last_report = 0;
-    for i in 0..z.len() {
-        let mut e = z.by_index(i)?;
-        let relative = checked_entry(&e, &mut names, &mut unpacked)?;
-        if relative.iter().next().is_none_or(|n| n != "Payload") {
-            continue;
-        }
-        let size = e.size();
-        if is_main_info(&relative) {
-            if main.is_some() || size > MAX_INFO_PLIST {
-                return Err("ambiguous or oversized main Info.plist".into());
+impl Archive {
+    pub fn extract(&mut self, root: &Path, mut progress: impl FnMut(u64)) -> Result<PathBuf> {
+        let mut directories = BTreeSet::new();
+        let mut written = 0;
+        let mut last_report = 0;
+        let mut masked_owner_mode = None;
+        for (index, relative) in &self.entries {
+            let mut entry = self.zip.by_index(*index)?;
+            let directory = if entry.is_dir() {
+                relative.as_path()
+            } else {
+                relative.parent().ok_or("bad archive path")?
+            };
+            if directories.insert(directory) {
+                fs::create_dir_all(root.join(directory))?;
             }
-            main = relative.parent().map(|p| root.join(p));
-        }
-        let out = root.join(&relative);
-        if e.is_dir() {
-            fs::create_dir_all(&out)?;
-            continue;
-        }
-        fs::create_dir_all(out.parent().ok_or("bad archive path")?)?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&out)?;
-        let mut input = e.by_ref().take(size + 1);
-        let mut copied = 0;
-        loop {
-            let bytes = std::io::copy(&mut input.by_ref().take(EXTRACT_CHUNK), &mut f)?;
-            copied += bytes;
-            written += bytes;
-            if written - last_report >= EXTRACT_CHUNK {
-                progress(written);
-                last_report = written;
+            if entry.is_dir() {
+                continue;
             }
-            if bytes < EXTRACT_CHUNK {
-                break;
+            let path = root.join(relative);
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            if masked_owner_mode.is_none() {
+                masked_owner_mode = Some(file.metadata()?.permissions().mode() & 0o600 != 0o600);
+            }
+            let size = entry.size();
+            let mut output = BufWriter::with_capacity(size.min(ZIP_BUFFER as u64) as usize, file);
+            let mut input = entry.by_ref().take(size + 1);
+            let mut copied = 0;
+            loop {
+                let bytes = std::io::copy(&mut input.by_ref().take(EXTRACT_CHUNK), &mut output)?;
+                copied += bytes;
+                written += bytes;
+                if written - last_report >= EXTRACT_CHUNK {
+                    progress(written);
+                    last_report = written;
+                }
+                if bytes < EXTRACT_CHUNK {
+                    break;
+                }
+            }
+            if copied != size {
+                return Err("ZIP extraction size mismatch".into());
+            }
+            output.flush()?;
+            if let Some(mode) = entry.unix_mode() {
+                let execute = mode & 0o111;
+                if execute != 0 || masked_owner_mode == Some(true) {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600 | execute))?;
+                }
             }
         }
-        if copied != size {
-            return Err("ZIP extraction size mismatch".into());
+        if written > last_report {
+            progress(written);
         }
-        f.flush()?;
-        if let Some(m) = e.unix_mode() {
-            fs::set_permissions(&out, fs::Permissions::from_mode(0o600 | (m & 0o111)))?;
-        }
+        Ok(root.join(&self.app))
     }
-    main.ok_or_else(|| "missing extracted app".into())
 }
 pub fn bundle_info(path: &Path) -> Result<IpaInfo> {
     let d: Dictionary = plist::from_file(path.join("Info.plist"))?;
@@ -415,7 +490,11 @@ pub(crate) mod tests {
         let size = EXTRACT_CHUNK + 1;
         write_ipa(&path, size);
         let mut progress = Vec::new();
-        let bundle = extract(&path, &scratch.0, |bytes| progress.push(bytes)).unwrap();
+        let (mut archive, info) = inspect(&path).unwrap();
+        assert_eq!(info.bundle_id, "com.example.app");
+        let bundle = archive
+            .extract(&scratch.0, |bytes| progress.push(bytes))
+            .unwrap();
         assert_eq!(bundle_info(&bundle).unwrap().bundle_id, "com.example.app");
         assert_eq!(fs::metadata(bundle.join("payload")).unwrap().len(), size);
         assert!(progress.iter().any(|bytes| *bytes >= EXTRACT_CHUNK));

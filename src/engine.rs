@@ -15,7 +15,7 @@ use isideload::auth::apple_account::TwoFactorCallbackResponse;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, mpsc},
     time::{Duration, Instant, SystemTime},
 };
@@ -210,6 +210,8 @@ pub enum Action {
     Install {
         id: String,
         confirm: bool,
+        #[serde(default)]
+        retry: bool,
     },
     AcknowledgeInstall {
         bundle_id: String,
@@ -414,7 +416,10 @@ struct StagedIpa {
     path: PathBuf,
 }
 enum IpaSource {
-    Archive(StagedIpa),
+    Archive {
+        archive: ipa::Archive,
+        _scratch: Scratch,
+    },
     Extracted(StagedIpa),
 }
 struct ImportedIpa {
@@ -665,12 +670,12 @@ impl Engine {
             }
             Command::Ipa(scratch, path) => {
                 self.message("正在检查 IPA 结构及应用信息…");
-                let info = ipa::inspect(&path)?;
+                let (archive, info) = ipa::inspect(&path)?;
                 self.ipa = Some(ImportedIpa {
-                    source: IpaSource::Archive(StagedIpa {
+                    source: IpaSource::Archive {
+                        archive,
                         _scratch: scratch,
-                        path,
-                    }),
+                    },
                     info: info.clone(),
                 });
                 self.shared_profile = None;
@@ -799,7 +804,7 @@ impl Engine {
                         .await?
                 }
                 Action::CheckSharedProfile => self.check_shared_profile().await,
-                Action::Install { id, confirm } => self.install(&id, confirm).await?,
+                Action::Install { id, confirm, retry } => self.install(&id, confirm, retry).await?,
                 Action::AcknowledgeInstall { bundle_id, confirm } => {
                     self.acknowledge_install(&bundle_id, confirm).await?;
                 }
@@ -1166,16 +1171,20 @@ impl Engine {
             inventory_complete,
         })
     }
-    fn extract_ipa(&self, archive: &StagedIpa, original_id: &str) -> Result<StagedIpa> {
-        let scratch = Scratch::new(&self.ws.root)?;
-        self.message("正在解包 IPA…");
-        let path = ipa::extract(&archive.path, &scratch.0, |bytes| {
-            self.message(format!(
-                "正在解包 IPA，已解出 {} MiB…",
-                bytes / (1024 * 1024)
-            ));
-        })
-        .map_err(|error| format!("解包 IPA 失败：{error}"))?;
+    fn extract_ipa(
+        root: &Path,
+        state: &Mutex<View>,
+        archive: &mut ipa::Archive,
+        original_id: &str,
+    ) -> Result<StagedIpa> {
+        let scratch = Scratch::new(root)?;
+        lock(state).message = "正在解包 IPA…".into();
+        let path = archive
+            .extract(&scratch.0, |bytes| {
+                lock(state).message =
+                    format!("正在解包 IPA，已解出 {} MiB…", bytes / (1024 * 1024));
+            })
+            .map_err(|error| format!("解包 IPA 失败：{error}"))?;
         if ipa::bundle_info(&path)?.bundle_id != original_id {
             return Err("解包后的 Bundle ID 与导入时不一致，请重新导入 IPA".into());
         }
@@ -1232,10 +1241,11 @@ impl Engine {
             Vec::new()
         };
         device.finish().await?;
-        let input = self.ipa.as_ref().ok_or("请先导入 IPA")?;
-        if let IpaSource::Archive(archive) = &input.source {
-            let extracted = self.extract_ipa(archive, &input.info.bundle_id)?;
-            self.ipa.as_mut().ok_or("请先导入 IPA")?.source = IpaSource::Extracted(extracted);
+        let input = self.ipa.as_mut().ok_or("请先导入 IPA")?;
+        if let IpaSource::Archive { archive, .. } = &mut input.source {
+            let extracted =
+                Self::extract_ipa(&self.ws.root, &self.state, archive, &input.info.bundle_id)?;
+            input.source = IpaSource::Extracted(extracted);
         }
         let Some(ImportedIpa {
             source: IpaSource::Extracted(staged),
@@ -1334,7 +1344,15 @@ impl Engine {
             return Err("unparsed old profiles; cannot safely overwrite".into());
         }
         let staged = match input.source {
-            IpaSource::Archive(archive) => self.extract_ipa(&archive, &input.info.bundle_id)?,
+            IpaSource::Archive {
+                mut archive,
+                _scratch,
+            } => Self::extract_ipa(
+                &self.ws.root,
+                &self.state,
+                &mut archive,
+                &input.info.bundle_id,
+            )?,
             IpaSource::Extracted(staged) => staged,
         };
         if extension_mode == ExtensionMode::Remove {
@@ -1402,7 +1420,7 @@ impl Engine {
         s.message = "IPA 已签名，等待确认安装；尚未修改设备 App".into();
         Ok(())
     }
-    async fn install(&mut self, id: &str, confirm: bool) -> Result<()> {
+    async fn install(&mut self, id: &str, confirm: bool, retry: bool) -> Result<()> {
         if !confirm {
             return Err("explicit install confirmation required".into());
         }
@@ -1418,7 +1436,12 @@ impl Engine {
         let udid = signed.udid.clone();
         let bundle_id = signed.view.bundle_id.clone();
         let mut pending = PendingInstalls::read(&self.ws, &udid)?;
-        if pending.stages.contains_key(&bundle_id) {
+        let previous_staging = pending.stages.get(&bundle_id);
+        if retry {
+            if self.install_readback_device(&bundle_id)? != udid || previous_staging.is_none() {
+                return Err("设备或安装记录已变化，请重新读取清单".into());
+            }
+        } else if previous_staging.is_some() {
             let mut s = lock(&self.state);
             s.inventory.complete = false;
             s.set_pending_installs(&pending);
@@ -1428,16 +1451,7 @@ impl Engine {
         if team.team_id != signed.team {
             return Err("签名团队已变化，请重新签名".into());
         }
-        let mut d = Session::open(&self.ws.pairing).await?;
-        if d.info.udid != signed.udid {
-            return Err("device changed; install refused".into());
-        }
-        let apps = d.apps().await?;
-        let old_raw = d.raw_profiles().await?;
-        let (old, failed) = profiles::parse_all(&old_raw);
-        if apps.iter().any(|a| a.id == signed.view.bundle_id) && failed != 0 {
-            return Err("unparsed old profiles; cannot safely overwrite".into());
-        }
+        self.message("正在核对签名产物…");
         let verified = ipa::verify_signed(
             &signed.path,
             &signed.team,
@@ -1446,6 +1460,21 @@ impl Engine {
             &signed.certificate_fingerprint,
             signed.shared.as_ref(),
         )?;
+        self.message("正在连接设备并核对已安装的 App…");
+        let mut d = Session::open(&self.ws.pairing).await?;
+        if d.info.udid != signed.udid {
+            return Err("device changed; install refused".into());
+        }
+        let apps = d.apps().await?;
+        let old_raw = if apps.iter().any(|app| app.id == bundle_id) {
+            d.raw_profiles().await?
+        } else {
+            Vec::new()
+        };
+        let (old, failed) = profiles::parse_all(&old_raw);
+        if failed != 0 {
+            return Err("unparsed old profiles; cannot safely overwrite".into());
+        }
         if let Some(proof) = &signed.shared {
             proof.check_overwrite(&self.ws, &signed.team, &udid, &bundle_id, &apps, &old_raw)?;
         } else {
@@ -1458,6 +1487,11 @@ impl Engine {
             )?;
         }
         let nonce = storage::random_id()?;
+        if let Some(previous_nonce) = previous_staging {
+            self.message("正在清理上次安装的暂存…");
+            d.cleanup_staging(previous_nonce).await?;
+        }
+        // Replace the old record only after its staging is cleaned, and persist before any new write.
         pending.stages.insert(bundle_id.clone(), nonce.clone());
         pending.save(&self.ws, &udid)?;
         let mut requested = false;
@@ -1480,12 +1514,12 @@ impl Engine {
                 let cleared = !requested
                     && d.cleanup_staging(&nonce).await.is_ok()
                     && pending.clear(&self.ws, &udid, &bundle_id).is_ok();
+                let mut s = lock(&self.state);
                 if !cleared {
-                    let mut s = lock(&self.state);
                     s.inventory.device = Some(d.info.clone());
                     s.inventory.complete = false;
-                    s.set_pending_installs(&pending);
                 }
+                s.set_pending_installs(&pending);
                 return Err(e);
             }
         };
@@ -1495,7 +1529,7 @@ impl Engine {
             Some(proof) => proof.save_receipt(&self.ws, &signed.team, &udid, &bundle_id),
             None => wildcard::clear_receipt(&self.ws, &udid, &bundle_id),
         };
-        self.signed = None;
+        let signed = self.signed.take();
         lock(&self.state).signed = None;
         let profiles = d
             .raw_profiles()
@@ -1504,6 +1538,7 @@ impl Engine {
             .map(|raw| profiles::parse_all(&raw));
         let info = d.info.clone();
         let closed = d.finish().await.is_ok();
+        drop(signed);
         let complete = profiles.is_some() && closed;
         let (profiles, failed) = profiles.unwrap_or_default();
         let mut s = lock(&self.state);
@@ -1530,25 +1565,29 @@ impl Engine {
         Ok(())
     }
 
+    fn install_readback_device(&self, bundle_id: &str) -> Result<String> {
+        let s = lock(&self.state);
+        if !s.inventory.complete
+            || !s
+                .pending_installs
+                .iter()
+                .any(|install| install.bundle_id == bundle_id)
+        {
+            return Err("请先读回设备清单并确认上次安装结果".into());
+        }
+        Ok(s.inventory
+            .device
+            .as_ref()
+            .ok_or("设备尚未验证")?
+            .udid
+            .clone())
+    }
+
     async fn acknowledge_install(&mut self, bundle_id: &str, confirm: bool) -> Result<()> {
-        let udid = {
-            let s = lock(&self.state);
-            if !confirm
-                || !s.inventory.complete
-                || !s
-                    .pending_installs
-                    .iter()
-                    .any(|install| install.bundle_id == bundle_id)
-            {
-                return Err("请先读取设备清单并确认上次安装结果".into());
-            }
-            s.inventory
-                .device
-                .as_ref()
-                .ok_or("设备尚未验证")?
-                .udid
-                .clone()
-        };
+        if !confirm {
+            return Err("清理安装暂存需要确认".into());
+        }
+        let udid = self.install_readback_device(bundle_id)?;
         let mut pending = PendingInstalls::read(&self.ws, &udid)?;
         let nonce = pending
             .stages
@@ -1564,7 +1603,7 @@ impl Engine {
         pending.clear(&self.ws, &udid, bundle_id)?;
         let mut s = lock(&self.state);
         s.set_pending_installs(&pending);
-        s.message = "已清理设备上的安装暂存，可以重新确认安装。".into();
+        s.message = "已清理设备上的安装暂存。".into();
         Ok(())
     }
 }
@@ -1824,8 +1863,13 @@ mod tests {
             shared: None,
             created: Instant::now(),
         });
-        for (id, expected) in [("stale-id", "变化"), ("new-signed-id", "读回")] {
-            let error = engine.install(id, true).await.unwrap_err();
+        for (id, confirm, retry, expected) in [
+            ("stale-id", true, false, "变化"),
+            ("new-signed-id", true, false, "读回"),
+            ("new-signed-id", false, true, "confirmation"),
+            ("new-signed-id", true, true, "读回"),
+        ] {
+            let error = engine.install(id, confirm, retry).await.unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
         assert!(path.is_dir());
@@ -1835,6 +1879,25 @@ mod tests {
                 .await
                 .is_err()
         );
+        for (udid, expected) in [
+            ("another-device", "设备或安装记录"),
+            ("device", "登录 Apple ID"),
+        ] {
+            {
+                let mut state = lock(&engine.state);
+                state.inventory.device = Some(DeviceInfo {
+                    name: "Fixture".into(),
+                    version: "18.0".into(),
+                    udid: udid.into(),
+                });
+                state.inventory.complete = true;
+            }
+            let error = engine
+                .install("new-signed-id", true, true)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
         engine
             .run(Command::Action(Action::DiscardSigned))
             .await

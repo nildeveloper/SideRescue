@@ -13,6 +13,7 @@ use rustls::{
 };
 use serde::Serialize;
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -30,6 +31,8 @@ const PEER: &str = "10.7.0.1";
 const PORT: u16 = 62078;
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 const IO: Duration = Duration::from_secs(30);
+const AFC_WRITE_CHUNK: usize = 1024 * 1024;
+const UPLOAD_REPORT_BYTES: u64 = 4 * 1024 * 1024;
 type Socket = Box<dyn idevice::ReadWrite>;
 
 pub async fn bounded<T, E: std::fmt::Display>(
@@ -146,6 +149,7 @@ impl ServerCertVerifier for DevicePin {
     }
 }
 
+#[derive(Clone)]
 struct Pairing {
     host: String,
     buid: String,
@@ -289,7 +293,9 @@ impl Heartbeat {
         Self { rx, task }
     }
     fn count(&self) -> Result<u64> {
-        self.rx.borrow().ok_or_else(|| "Heartbeat lost".into())
+        self.rx
+            .borrow()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Heartbeat lost").into())
     }
     async fn after(&mut self, n: u64) -> Result<u64> {
         let state = timeout(
@@ -304,7 +310,10 @@ impl Heartbeat {
         let mut rx = self.rx.clone();
         tokio::select! {
             biased;
-            _=rx.wait_for(|s|s.is_none()) => Err("Heartbeat lost; operation outcome may be uncertain".into()),
+            _ = rx.wait_for(|s| s.is_none()) => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Heartbeat lost; operation outcome may be uncertain",
+            ).into()),
             result=f=>result,
         }
     }
@@ -338,9 +347,9 @@ pub struct Session {
     hb: Heartbeat,
     pub info: DeviceInfo,
 }
-async fn service(socket: &mut Socket, p: &Pairing, name: &str) -> Result<Socket> {
-    let d = bounded(
-        &format!("StartService {name}"),
+async fn start_service(socket: &mut Socket, name: &str) -> Result<Dictionary> {
+    timeout(
+        IO,
         exchange(
             socket,
             dict(&[
@@ -350,7 +359,29 @@ async fn service(socket: &mut Socket, p: &Pairing, name: &str) -> Result<Socket>
             ]),
         ),
     )
-    .await?;
+    .await
+    .map_err(|_| format!("StartService {name}: timeout"))?
+    .map_err(|error| {
+        let kind = error
+            .downcast_ref::<io::Error>()
+            .map_or(io::ErrorKind::Other, io::Error::kind);
+        io::Error::new(kind, format!("StartService {name}: {error}")).into()
+    })
+}
+fn service_disconnected(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+        )
+    })
+}
+async fn service(socket: &mut Socket, p: &Pairing, name: &str) -> Result<Socket> {
+    let d = start_service(socket, name).await?;
     let port = d
         .get("Port")
         .and_then(Value::as_unsigned_integer)
@@ -380,12 +411,19 @@ async fn get_value(socket: &mut Socket, key: &str) -> Result<String> {
 }
 impl Session {
     pub async fn open(path: &Path) -> Result<Self> {
-        timeout(Duration::from_secs(90), Self::connect(path))
-            .await
-            .map_err(|_| "连接设备超时（90 秒），请检查 LocalDevVPN、配对及前台状态")?
+        Self::open_paired(pairing(&std::fs::read(path)?)?).await
     }
-    async fn connect(path: &Path) -> Result<Self> {
-        let p = pairing(&std::fs::read(path)?)?;
+    async fn open_paired(pairing: Pairing) -> Result<Self> {
+        timeout(Duration::from_secs(90), async {
+            match Self::connect(pairing.clone()).await {
+                Err(error) if service_disconnected(error.as_ref()) => Self::connect(pairing).await,
+                result => result,
+            }
+        })
+        .await
+        .map_err(|_| "连接设备超时（90 秒），请检查 LocalDevVPN、配对及前台状态")?
+    }
+    async fn connect(p: Pairing) -> Result<Self> {
         let mut socket = tcp(PORT).await?;
         let query = bounded(
             "QueryType",
@@ -441,6 +479,22 @@ impl Session {
         })
     }
     async fn service(&mut self, name: &str) -> Result<Socket> {
+        let error = match self
+            .hb
+            .guard(service(&mut self.socket, &self.pairing, name))
+            .await
+        {
+            Err(error) if service_disconnected(error.as_ref()) => error,
+            result => return result,
+        };
+        // Reopen a disconnected Lockdown session before returning a service socket to the caller.
+        let renewed = Self::open_paired(self.pairing.clone())
+            .await
+            .map_err(|retry| format!("{error}。重连设备失败：{retry}"))?;
+        if renewed.info.udid != self.info.udid {
+            return Err("重连后的设备已变化，请重新确认".into());
+        }
+        *self = renewed;
         self.hb
             .guard(service(&mut self.socket, &self.pairing, name))
             .await
@@ -584,7 +638,19 @@ impl Session {
         on_request: impl FnOnce(),
         mut progress: impl FnMut(String),
     ) -> Result<(Vec<App>, bool)> {
-        let entries = bundle_entries(bundle)?;
+        progress("正在扫描签名包…".into());
+        let local = bundle.to_owned();
+        let (entries, total_bytes) =
+            tokio::task::spawn_blocking(move || bundle_entries(&local)).await??;
+        let upload_progress = |bytes: u64, entries_done: usize| {
+            format!(
+                "上传到设备 {:.1} / {:.1} MiB，{entries_done}/{} 项…",
+                bytes as f64 / (1024.0 * 1024.0),
+                total_bytes as f64 / (1024.0 * 1024.0),
+                entries.len(),
+            )
+        };
+        progress(upload_progress(0, 0));
         let remote = staging_path(nonce)?;
         let socket = self.service("com.apple.afc").await?;
         let mut afc = AfcClient::new(Idevice::new(socket, "SideRescue"));
@@ -594,39 +660,51 @@ impl Session {
             .await?;
         self.hb
             .guard(async {
-                let total = entries.len();
-                let mut buffer = vec![0; 128 * 1024];
-                for (i, (relative, is_dir)) in entries.iter().enumerate() {
-                    let path = format!("{remote}/{relative}");
-                    if *is_dir {
-                        bounded("mkdir", afc.mk_dir(path)).await?;
-                    } else {
-                        let mut input = tokio::fs::File::open(bundle.join(relative)).await?;
-                        let len = input.metadata().await?.len();
+                // This is the maximum payload idevice sends in one acknowledged AFC Write.
+                let mut buffer = vec![0; AFC_WRITE_CHUNK];
+                let mut uploaded = 0;
+                let mut last_report = 0;
+                for (i, entry) in entries.iter().enumerate() {
+                    let path = format!("{remote}/{}", entry.relative);
+                    if let Some(len) = entry.size {
+                        let mut input = tokio::fs::File::open(bundle.join(&entry.relative)).await?;
                         let mut f =
                             bounded("AFC open", afc.open(path.clone(), AfcFopenMode::WrOnly))
                                 .await?;
-                        loop {
-                            let n = input.read(&mut buffer).await?;
-                            if n == 0 {
-                                break;
+                        let mut remaining = len;
+                        while remaining > 0 {
+                            let bytes = remaining.min(AFC_WRITE_CHUNK as u64);
+                            let chunk = &mut buffer[..bytes as usize];
+                            input.read_exact(chunk).await?;
+                            bounded("AFC write", f.write_entire(chunk)).await?;
+                            remaining -= bytes;
+                            uploaded += bytes;
+                            if uploaded - last_report >= UPLOAD_REPORT_BYTES {
+                                progress(upload_progress(uploaded, i));
+                                last_report = uploaded;
                             }
-                            bounded("AFC write", f.write_entire(&buffer[..n])).await?;
                         }
                         bounded("AFC close", f.close()).await?;
+                        if input.read(&mut buffer[..1]).await? != 0 {
+                            return Err("signed file changed during upload".into());
+                        }
                         if bounded("AFC stat", afc.get_file_info(path)).await?.size as u64 != len {
                             return Err("uploaded file length mismatch".into());
                         }
+                    } else {
+                        bounded("mkdir", afc.mk_dir(path)).await?;
                     }
-                    if i % 10 == 0 || i + 1 == total {
-                        progress(format!("上传 {}/{}", i + 1, total));
+                    if (i + 1) % 64 == 0 || i + 1 == entries.len() {
+                        progress(upload_progress(uploaded, i + 1));
+                        last_report = uploaded;
                     }
                 }
                 Ok(())
             })
             .await?;
-        progress("请求安装，期间请勿退出".into());
+        progress("上传完成，正在连接安装服务…".into());
         let mut proxy = self.service("com.apple.mobile.installation_proxy").await?;
+        progress("请求安装，期间请勿退出".into());
         let mut req = dict(&[("Command", "Install"), ("PackagePath", &remote)]);
         req.insert(
             "ClientOptions".into(),
@@ -704,11 +782,15 @@ fn status_zero(d: &Dictionary) -> Result<()> {
         Err("misagent did not return Status=0".into())
     }
 }
-fn bundle_entries(root: &Path) -> Result<Vec<(String, bool)>> {
+struct BundleEntry {
+    relative: String,
+    size: Option<u64>,
+}
+fn bundle_entries(root: &Path) -> Result<(Vec<BundleEntry>, u64)> {
     fn walk(
         root: &Path,
         dir: &Path,
-        entries: &mut Vec<(String, bool)>,
+        entries: &mut Vec<BundleEntry>,
         total: &mut u64,
     ) -> Result<()> {
         for item in std::fs::read_dir(dir)? {
@@ -726,24 +808,28 @@ fn bundle_entries(root: &Path) -> Result<Vec<(String, bool)>> {
             if entries.len() >= 20000 {
                 return Err("too many bundle entries".into());
             }
-            entries.push((relative, ty.is_dir()));
-            if ty.is_dir() {
-                walk(root, &path, entries, total)?;
-            } else {
-                *total = total
-                    .checked_add(item.metadata()?.len())
-                    .ok_or("size overflow")?;
+            let size = if ty.is_file() {
+                let size = item.metadata()?.len();
+                *total = total.checked_add(size).ok_or("size overflow")?;
                 if *total > 512 * 1024 * 1024 {
                     return Err("bundle exceeds 512 MiB".into());
                 }
+                Some(size)
+            } else {
+                None
+            };
+            entries.push(BundleEntry { relative, size });
+            if ty.is_dir() {
+                walk(root, &path, entries, total)?;
             }
         }
         Ok(())
     }
     let mut entries = Vec::new();
-    walk(root, root, &mut entries, &mut 0)?;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(entries)
+    let mut total = 0;
+    walk(root, root, &mut entries, &mut total)?;
+    entries.sort_by(|a, b| a.relative.cmp(&b.relative));
+    Ok((entries, total))
 }
 
 pub async fn inspect(path: PathBuf, command: &str) -> Result<()> {
@@ -920,6 +1006,55 @@ mod tests {
         send(&mut client, request.clone()).await.unwrap();
         assert_eq!(receive(&mut server).await.unwrap(), request);
     }
+
+    #[tokio::test]
+    async fn only_transport_disconnects_are_retryable_start_service_failures() {
+        let name = "com.apple.mobile.installation_proxy";
+        for rejected in [false, true] {
+            let (client, server) = tokio::io::duplex(4096);
+            let mut client: Socket = Box::new(client);
+            let mut server: Socket = Box::new(server);
+            let (_, result) = tokio::join!(
+                async move {
+                    let request = receive(&mut server).await.unwrap();
+                    assert_eq!(text(&request, "Service").unwrap(), name);
+                    if rejected {
+                        send(&mut server, dict(&[("Error", "InvalidService")]))
+                            .await
+                            .unwrap();
+                    }
+                },
+                start_service(&mut client, name),
+            );
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(name));
+            assert_eq!(service_disconnected(error.as_ref()), !rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn heartbeat_loss_is_a_transport_disconnect() {
+        let (tx, rx) = watch::channel(Some(1));
+        let heartbeat = Heartbeat {
+            rx,
+            task: tokio::spawn(std::future::pending()),
+        };
+        let error = heartbeat
+            .guard(async {
+                tx.send(None).unwrap();
+                std::future::pending::<Result<()>>().await
+            })
+            .await
+            .unwrap_err();
+        assert!(service_disconnected(error.as_ref()));
+
+        let error = heartbeat
+            .guard::<()>(async { panic!("service started after the heartbeat was lost") })
+            .await
+            .unwrap_err();
+        assert!(service_disconnected(error.as_ref()));
+    }
+
     #[test]
     fn rejects_invalid_pairing() {
         assert!(validate_pairing(b"not a plist").is_err());

@@ -6,6 +6,12 @@ const script = fs.readFileSync(__dirname + '/app.js', 'utf8');
 
 function loadApp() {
   const nodes = new Map();
+  const createNode = () => ({
+    value: '',
+    children: [],
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; },
+  });
   const label = { dataset: {}, classList: { toggle() {} } };
   const clock = { now: Date.parse('2027-01-01T00:00:00Z'), timer: null };
   const document = {
@@ -14,9 +20,10 @@ function loadApp() {
     querySelectorAll(selector) {
       return selector === '[data-expiration]' ? [label] : [];
     },
+    createElement: createNode,
     getElementById(id) {
       if (!nodes.has(id)) {
-        nodes.set(id, { value: '' });
+        nodes.set(id, createNode());
       }
       return nodes.get(id);
     },
@@ -137,6 +144,45 @@ test('a partial readback keeps refresh paused until the user confirms', async ()
     assert.equal(refreshable(app), false);
     state.pending_refresh = null;
     assert.equal(refreshable(app), true);
+  })()`, context);
+});
+
+test('installation retry requires readback, a matching signed package, and confirmation', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    state = {
+      inventory_complete: false,
+      signed: { id: 'signed-package', bundle_id: 'example.app' },
+      pending_installs: [{ bundle_id: 'example.app', version: null }, { bundle_id: 'other.app', version: '1.0' }],
+    };
+    const list = el('pending-install-list');
+    renderPendingInstalls(state);
+    assert.equal(el('read-install').hidden, false);
+    assert.equal(list.children[0].children.length, 1);
+
+    state.inventory_complete = true;
+    renderPendingInstalls(state);
+    assert.equal(el('read-install').hidden, true);
+    const [retry, cleanup] = list.children[0].children[1].children;
+    assert.equal(retry.textContent, '清理并重试安装');
+    assert.equal(cleanup.textContent, '仅清理暂存');
+    assert.equal(list.children[1].children[1].children.length, 1);
+
+    let accepted = false;
+    const requests = [];
+    confirmAction = async () => accepted;
+    act = async payload => requests.push(payload);
+    await retry.onclick();
+    assert.equal(requests.length, 0);
+    accepted = true;
+    await retry.onclick();
+    assert.deepEqual(requests, [{ action: 'install', id: 'signed-package', confirm: true, retry: true }]);
+
+    state.signed = null;
+    renderPendingInstalls(state);
+    const [cleanupOnly] = list.children[0].children[1].children;
+    await cleanupOnly.onclick();
+    assert.deepEqual(requests[1], { action: 'acknowledge_install', bundle_id: 'example.app', confirm: true });
   })()`, context);
 });
 
