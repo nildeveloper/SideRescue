@@ -125,9 +125,10 @@ impl Bundle {
     }
 
     pub fn bundle_name(&self) -> Option<&str> {
-        self.app_info
-            .get("CFBundleName")
-            .and_then(|v| v.as_string())
+        ["CFBundleName", "CFBundleDisplayName"]
+            .into_iter()
+            .filter_map(|key| self.app_info.get(key).and_then(Value::as_string))
+            .find(|name| !name.trim().is_empty())
     }
 
     pub fn app_extensions(&self) -> &[Bundle] {

@@ -71,6 +71,34 @@ test('IPA upload checks and deadline follow the server limits', async () => {
   })()`, context);
 });
 
+test('signing shares an App ID only after eligibility and confirms extension removal', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    state = {ipa: {extensions: 2}, shared_profile: {available: false}};
+    el('expected-id').value = 'com.example.app.TEAM';
+    const requests = [];
+    let confirmation;
+    act = async payload => { requests.push(payload); };
+    confirmAction = async (_title, text) => { confirmation = text; return true; };
+    renderFeedback = () => {};
+    el('extension-mode').value = 'shared';
+    await el('sign').onclick();
+    assert.equal(requests.length, 0);
+
+    state.shared_profile.available = true;
+    el('embed-private-key').checked = true;
+    await el('sign').onclick();
+    assert.equal(requests[0].extension_mode, 'shared');
+    assert.equal(requests[0].embed_private_key, false);
+    assert.match(confirmation, /保留扩展/);
+
+    el('extension-mode').value = 'remove';
+    await el('sign').onclick();
+    assert.equal(requests[1].extension_mode, 'remove');
+    assert.match(confirmation, /移除扩展/);
+  })()`, context);
+});
+
 test('the countdown expires locally while the inventory stays the same', () => {
   const { context, label, clock, document } = loadApp();
   label.dataset.expiration = '2027-01-01T01:00:00Z';

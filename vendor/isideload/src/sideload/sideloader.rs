@@ -142,6 +142,10 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         }
         .clone();
 
+        if let Some(callback) = &progress_callback {
+            callback(0.12).await;
+        }
+
         let group_identifier = format!(
             "group.{}",
             if Some(SpecialApp::SideStoreLc) == special {

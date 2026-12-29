@@ -2,12 +2,14 @@ mod account;
 mod device;
 mod engine;
 mod ipa;
+mod macho_entitlements;
 mod managed;
 mod profiles;
 mod recovery;
 mod session_cache;
 mod storage;
 mod web;
+mod wildcard;
 
 use std::{error::Error, path::PathBuf, process::ExitCode, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;

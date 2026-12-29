@@ -28,6 +28,9 @@ pub enum SideloadError {
     #[error("Invalid bundle: {0}")]
     InvalidBundle(String),
 
+    #[error("App ID quota needs {required} slots, with {available} available")]
+    AppIdQuota { required: usize, available: usize },
+
     #[cfg(feature = "install")]
     #[error("{0}")]
     IdeviceError(#[from] IdeviceError),

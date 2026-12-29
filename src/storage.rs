@@ -131,7 +131,6 @@ pub struct Workspace {
     pub root: PathBuf,
     pub pairing: PathBuf,
     pub p12: PathBuf,
-    pub ipa: PathBuf,
 }
 impl Workspace {
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -139,7 +138,6 @@ impl Workspace {
         Ok(Self {
             pairing: root.join("pairing.plist"),
             p12: root.join("incoming.p12"),
-            ipa: root.join("incoming.ipa"),
             root,
         })
     }

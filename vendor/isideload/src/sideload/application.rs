@@ -147,14 +147,10 @@ impl Application {
     }
 
     pub fn main_app_name(&self) -> Result<String, Report> {
-        let str = self
-            .bundle
-            .bundle_name()
-            .ok_or_report()
-            .context("Failed to get main app name")?
-            .to_string();
-
-        Ok(str)
+        match self.bundle.bundle_name() {
+            Some(name) => Ok(name.to_owned()),
+            None => self.main_bundle_id(),
+        }
     }
 
     pub fn update_bundle_id(
@@ -218,38 +214,19 @@ impl Application {
             })
             .collect::<Vec<_>>();
 
-        if let Some(available) = list_app_ids_response.available_quantity {
-            if available < 0 {
-                warn!(
-                    "Apple reports a negative number of available app IDs ({}), which shouldn't be possible.",
-                    available
-                );
-                // Since the App IDs should never be negative in the first place, it might still be worth trying to register them anyways. Who knows.
-            } else {
-                // We only do the conversion if available is positive, else we get an integral conversion error
-                if app_ids_to_register.len() > available.try_into()? {
-                    bail!(
-                        "Not enough available app IDs. {} {} required, but only {} {} available.",
-                        app_ids_to_register.len(),
-                        if app_ids_to_register.len() == 1 {
-                            "is"
-                        } else {
-                            "are"
-                        },
-                        available,
-                        if available == 1 { "is" } else { "are" }
-                    );
-                }
-            }
+        let required = app_ids_to_register.len();
+        if let Some(available) = list_app_ids_response
+            .available_quantity
+            .and_then(|available| usize::try_from(available).ok())
+            && required > available
+        {
+            bail!(SideloadError::AppIdQuota {
+                required,
+                available,
+            });
         }
 
-        for bundle in app_ids_to_register {
-            let id = bundle.bundle_identifier().unwrap_or("");
-            let name = bundle.bundle_name().unwrap_or("");
-            dev_session.add_app_id(team, name, id, None).await?;
-        }
-        let list_app_id_response = dev_session.list_app_ids(team, None).await?;
-        let app_ids: Vec<_> = list_app_id_response
+        let mut app_ids: Vec<_> = list_app_ids_response
             .app_ids
             .into_iter()
             .filter(|app_id| {
@@ -258,6 +235,15 @@ impl Application {
                     .any(|bundle| app_id.identifier == bundle.bundle_identifier().unwrap_or(""))
             })
             .collect();
+        for bundle in app_ids_to_register {
+            let id = bundle.bundle_identifier().unwrap_or("");
+            let name = bundle.bundle_name().unwrap_or("");
+            let app_id = dev_session.add_app_id(team, name, id, None).await?;
+            if app_id.identifier != id {
+                bail!("Apple returned an unexpected App ID");
+            }
+            app_ids.push(app_id);
+        }
 
         info!("Registered app IDs");
         Ok(app_ids)

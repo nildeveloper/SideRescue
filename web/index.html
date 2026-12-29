@@ -23,7 +23,7 @@
 <div class="notice" id="notice"><span id="busy-dot" aria-hidden="true"></span><div class="notice-copy" role="status" aria-live="polite" aria-atomic="true"><strong id="notice-title">就绪</strong><span id="message">请选择操作。</span></div><button class="plain" id="notice-next" hidden>查看</button><button class="plain" id="skip-restore" hidden>跳过自动登录</button></div>
 <section id="apps-panel" class="tab-panel">
 <div class="section-heading"><h2>我的应用</h2><button class="plain action" id="inventory">刷新列表</button></div>
-<p class="hint tip info" id="app-hint">仅显示已安装且匹配开发描述文件的应用。</p>
+<p class="hint tip info" id="app-hint">显示可使用显式描述文件续签的已安装应用。</p>
 <div id="setup-guide" class="panel" hidden><strong id="setup-title">先连接设备</strong><p id="setup-detail" class="hint"></p><button id="setup-action" class="secondary">前往设置</button></div>
 <section id="pending-refresh" class="panel" hidden><h3>上次续签待核对</h3><p id="pending-refresh-message" class="hint" role="status"></p><div id="pending-profile-list"></div><button id="acknowledge-refresh" class="secondary action" hidden>确认核对</button></section>
 
@@ -38,6 +38,11 @@
 <button class="secondary action" id="upload-ipa">导入文件</button>
 <div id="ipa-info" class="details">尚未导入 IPA</div>
 <label>预期签名 Bundle ID<input id="expected-id" type="text" placeholder="原始 Bundle ID.TeamID" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+<div id="extension-options" hidden>
+<label>扩展处理<select id="extension-mode"><option value="separate">保留扩展，各自注册 App ID</option><option id="extension-mode-shared" value="shared" disabled>保留扩展，共用 1 个 App ID</option><option value="remove">移除扩展，仅签主 App</option></select></label>
+<button class="secondary action" id="check-shared-profile" type="button">检查能否共用 1 个 App ID</button>
+<p id="shared-profile-status" class="hint" role="status">检查当前团队的通配描述文件是否授权此 IPA。</p>
+</div>
 <p class="hint tip warn">签名可能注册设备、申请证书、App IDs 和 App Group。不会自动吊销证书；不兼容的覆盖安装会停止。</p>
 <details class="session-settings"><summary>自签工具兼容选项</summary><label class="check-row"><input id="embed-private-key" type="checkbox"><span>信任此 IPA，并将含签名私钥的加密 P12 写入 App</span></label></details>
 <button class="primary action" id="sign">签名 IPA</button>

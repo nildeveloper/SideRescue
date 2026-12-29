@@ -1,11 +1,12 @@
 [package]
 name = "siderescue"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [dependencies]
+apple-codesign-quick = "=0.1.0"
 idevice = { version = "=0.1.68", default-features = false, features = ["ring", "tcp", "afc"] }
 isideload = { path = "vendor/isideload", version = "=0.6.0", default-features = false, features = ["tokio-mt"] }
 plist = "1.8"

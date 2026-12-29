@@ -226,7 +226,9 @@ impl AppId {
         dev_session: &mut DeveloperSession,
         team: &DeveloperTeam,
     ) -> Result<(), Report> {
-        let app_group_feature_enabled = self.features.get_bool("APG3427HIY")?;
+        // The portal can omit a capability until it has been enabled.
+        let app_group_feature_enabled = self.features.contains_key("APG3427HIY")
+            && self.features.get_bool("APG3427HIY")?;
 
         if !app_group_feature_enabled {
             let body = plist!(dict {

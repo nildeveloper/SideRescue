@@ -345,6 +345,7 @@ pub(crate) mod tests {
         let mut signed = tlv(2, &[1]);
         signed.extend(tlv(0x31, &[]));
         signed.extend(tlv(0x30, &enc));
+        signed.extend(tlv(0x31, &[])); // Empty signer infos in the synthetic fixture.
         let mut outer = tlv(6, SIGNED_DATA);
         outer.extend(tlv(0xa0, &tlv(0x30, &signed)));
         tlv(0x30, &outer)
