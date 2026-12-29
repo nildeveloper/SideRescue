@@ -1,5 +1,6 @@
 //! Bounded IPA extraction into a private staging directory.
-use crate::{Result, managed, profiles, wildcard};
+use crate::{Result, device::App, macho_entitlements, managed, profiles, wildcard};
+use isideload::sideload::entitlements::DataAccessGroups;
 use plist::{Dictionary, Value};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -354,6 +355,11 @@ pub fn remove_extensions(root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub struct VerifiedIpa {
+    pub profiles: Vec<profiles::Profile>,
+    main_access_groups: DataAccessGroups,
+}
+
 pub fn verify_signed(
     root: &Path,
     team: &str,
@@ -361,14 +367,19 @@ pub fn verify_signed(
     expected: &str,
     certificate_fingerprint: &str,
     shared: Option<&wildcard::Proof>,
-) -> Result<Vec<profiles::Profile>> {
-    if bundle_info(root)?.bundle_id != expected {
-        return Err("signed bundle identifier does not equal confirmed target".into());
-    }
-    let mut out = Vec::new();
+) -> Result<VerifiedIpa> {
+    let mut profiles = Vec::new();
     let mut ids = BTreeSet::new();
+    let mut main_access_groups = None;
     for path in bundle_paths(root)? {
-        let id = bundle_info(&path)?.bundle_id;
+        let details: Dictionary = plist::from_file(path.join("Info.plist"))?;
+        let id = info(&details, 0)?.bundle_id;
+        if path == root && id != expected {
+            return Err("signed bundle identifier does not equal confirmed target".into());
+        }
+        if !ids.insert(id.clone()) {
+            return Err("签名产物含有重复的 Bundle ID".into());
+        }
         let raw = fs::read(path.join("embedded.mobileprovision"))?;
         let p = profiles::parse(&raw)?;
         let authorized = match shared {
@@ -386,71 +397,140 @@ pub fn verify_signed(
         if !p.certs.contains(certificate_fingerprint) {
             return Err(format!("profile for {id} does not allow the signing certificate").into());
         }
+        let claims = macho_entitlements::read(&bundle_executable(&path, &details)?)
+            .map_err(|error| format!("无法读取签名目标 {id} 的实际权限。{error}"))?;
+        let groups = DataAccessGroups::read(&claims)
+            .map_err(|error| format!("签名目标 {id} 的组权限格式无效。{error}"))?;
         if let Some(proof) = shared {
-            proof.verify_bundle(&path, &id, &raw)?;
-            if !ids.insert(id) {
-                return Err("签名产物含有重复的 Bundle ID".into());
+            proof.verify_bundle(&id, &raw, &claims)?;
+        } else {
+            for key in [
+                "application-identifier",
+                "com.apple.developer.team-identifier",
+            ] {
+                if claims.get(key) != p.entitlements.get(key) {
+                    return Err(format!("签名目标 {id} 的 {key} 与描述文件不一致").into());
+                }
             }
+            groups
+                .verify_profile(&p.entitlements)
+                .map_err(|error| format!("签名目标 {id} 的组权限校验失败。{error}"))?;
         }
-        if shared.is_none() || out.is_empty() {
-            out.push(p);
+        if path == root {
+            main_access_groups = Some(groups);
+        }
+        if shared.is_none() || profiles.is_empty() {
+            profiles.push(p);
         }
     }
     if let Some(proof) = shared {
         proof.check_targets(&ids)?;
     }
-    if out.is_empty() {
-        return Err("signed app contains no profiles".into());
-    }
-    Ok(out)
+    Ok(VerifiedIpa {
+        profiles,
+        main_access_groups: main_access_groups.ok_or("签名产物缺少主 App 的权限")?,
+    })
 }
+
+pub(crate) fn installed_access(app: &App) -> Result<(&str, &DataAccessGroups)> {
+    let identifier = app
+        .application_identifier
+        .as_deref()
+        .ok_or("设备清单缺少已安装 App 的签名标识，拒绝覆盖安装")?;
+    let groups = app
+        .access_groups
+        .as_ref()
+        .ok_or("设备清单缺少已安装 App 的实际签名组权限，拒绝覆盖安装")?;
+    Ok((identifier, groups))
+}
+
+fn overwrite_readback<'a>(
+    app: &'a App,
+    team: &str,
+    old: &[profiles::Profile],
+    has_child_bundles: bool,
+    extension_mode: ExtensionMode,
+) -> Result<(&'a str, &'a DataAccessGroups)> {
+    // Lookup reports the main application's actual permissions only.
+    if has_child_bundles {
+        return Err("设备清单无法核对已安装扩展的实际签名组权限，拒绝覆盖安装".into());
+    }
+    let access = installed_access(app)?;
+    if !old
+        .iter()
+        .any(|p| p.team == team && managed::matches_main(app, p))
+    {
+        return Err("无法核对已安装 App 的团队、签名标识和旧描述文件，拒绝覆盖安装".into());
+    }
+    if extension_mode != ExtensionMode::Remove {
+        let root_prefix = format!("{}.", app.id);
+        if old.iter().any(|p| p.bundle_id.starts_with(&root_prefix)) {
+            return Err("existing extension would be removed; refusing overwrite".into());
+        }
+    }
+    Ok(access)
+}
+
+pub fn preflight_overwrite(
+    root: &Path,
+    expected: &str,
+    team: &str,
+    old: &[profiles::Profile],
+    installed: &[App],
+    extension_mode: ExtensionMode,
+) -> Result<()> {
+    if let Some(app) = installed.iter().find(|app| app.id == expected) {
+        // The caller has already verified the staged bundle has no child app in Remove mode.
+        let has_child_bundles = extension_mode != ExtensionMode::Remove
+            && bundle_paths(root)?.iter().any(|path| path != root);
+        overwrite_readback(app, team, old, has_child_bundles, extension_mode)?;
+    }
+    Ok(())
+}
+
 pub fn check_overwrite(
     expected: &str,
-    signed: &[profiles::Profile],
+    signed: &VerifiedIpa,
     old: &[profiles::Profile],
-    installed: &[crate::device::App],
+    installed: &[App],
     extension_mode: ExtensionMode,
 ) -> Result<()> {
     let Some(app) = installed.iter().find(|a| a.id == expected) else {
         return Ok(());
     };
     let main = signed
+        .profiles
         .iter()
         .find(|p| p.bundle_id == expected)
         .ok_or("signed app is missing its main profile")?;
+    let (installed_identifier, installed_groups) = overwrite_readback(
+        app,
+        &main.team,
+        old,
+        signed.profiles.len() > 1,
+        extension_mode,
+    )?;
     let profile_identifier = main
         .entitlements
         .get("application-identifier")
         .and_then(Value::as_string);
-    if !managed::matches_main(app, main)
-        || app
-            .application_identifier
-            .as_deref()
-            .is_some_and(|id| Some(id) != profile_identifier)
-    {
+    if !managed::matches_main(app, main) || Some(installed_identifier) != profile_identifier {
         return Err("已安装 App 的签名团队或应用标识不兼容，拒绝覆盖安装".into());
     }
-    for p in signed {
-        let prior = old
-            .iter()
-            .filter(|o| o.bundle_id == p.bundle_id && o.team == p.team)
-            .collect::<Vec<_>>();
-        if prior.is_empty()
-            || prior
-                .iter()
-                .any(|o| o.entitlements != p.entitlements || o.prefixes != p.prefixes)
-        {
-            return Err(format!("existing app/extension {} permissions cannot be proven compatible; refusing overwrite",p.bundle_id).into());
-        }
+    if !installed_groups.same_effective_groups(&signed.main_access_groups, installed_identifier) {
+        return Err(
+            "已安装 App 的钥匙串组或 App Group 与新签名不同，拒绝覆盖安装以保护原数据".into(),
+        );
     }
-    let root_prefix = format!("{expected}.");
-    if extension_mode != ExtensionMode::Remove
-        && old.iter().any(|p| {
-            p.bundle_id.starts_with(&root_prefix)
-                && !signed.iter().any(|s| s.bundle_id == p.bundle_id)
-        })
+    if old
+        .iter()
+        .filter(|p| p.bundle_id == expected && p.team == main.team)
+        .any(|p| p.entitlements != main.entitlements || p.prefixes != main.prefixes)
     {
-        return Err("existing extension would be removed; refusing overwrite".into());
+        return Err(format!(
+            "existing app {expected} permissions cannot be proven compatible; refusing overwrite"
+        )
+        .into());
     }
     Ok(())
 }
@@ -458,11 +538,39 @@ pub fn check_overwrite(
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        device::App,
         profiles::tests::{sample, synthetic_cms},
         storage::Scratch,
     };
     use std::time::{Duration, SystemTime};
+
+    fn group_claims(keychain: &[&str], app_groups: &[&str]) -> Dictionary {
+        [
+            ("keychain-access-groups", keychain),
+            ("com.apple.security.application-groups", app_groups),
+        ]
+        .into_iter()
+        .map(|(key, groups)| {
+            (
+                key.to_owned(),
+                Value::Array(groups.iter().map(|group| (*group).into()).collect()),
+            )
+        })
+        .collect()
+    }
+
+    fn installed_app(profile: &profiles::Profile, claims: &Dictionary) -> App {
+        App {
+            id: profile.bundle_id.clone(),
+            name: "Example".into(),
+            version: "1".into(),
+            team: Some(profile.team.clone()),
+            development: Some(true),
+            application_identifier: profile.entitlements["application-identifier"]
+                .as_string()
+                .map(str::to_owned),
+            access_groups: Some(DataAccessGroups::read(claims).unwrap()),
+        }
+    }
 
     pub(crate) fn write_ipa(path: &Path, payload_bytes: u64) {
         let mut archive = zip::ZipWriter::new(fs::File::create(path).unwrap());
@@ -558,19 +666,15 @@ pub(crate) mod tests {
         let mut extension = main.clone();
         extension.bundle_id = format!("{}.widget", main.bundle_id);
         let old = [main.clone(), extension];
-        let mut app = App {
-            id: main.bundle_id.clone(),
-            name: "Example".into(),
-            version: "1".into(),
-            team: Some("TEAM".into()),
-            development: Some(true),
-            application_identifier: None,
+        let mut app = installed_app(&main, &main.entitlements);
+        let signed = VerifiedIpa {
+            profiles: vec![main.clone()],
+            main_access_groups: DataAccessGroups::read(&main.entitlements).unwrap(),
         };
-        let signed = std::slice::from_ref(&main);
         assert!(
             check_overwrite(
                 &main.bundle_id,
-                signed,
+                &signed,
                 &old,
                 std::slice::from_ref(&app),
                 ExtensionMode::Separate
@@ -580,7 +684,7 @@ pub(crate) mod tests {
         assert!(
             check_overwrite(
                 &main.bundle_id,
-                signed,
+                &signed,
                 &old,
                 std::slice::from_ref(&app),
                 ExtensionMode::Remove
@@ -589,63 +693,155 @@ pub(crate) mod tests {
         );
         app.team = Some("OTHER".into());
         assert!(
-            check_overwrite(&main.bundle_id, signed, &old, &[app], ExtensionMode::Remove).is_err()
+            check_overwrite(
+                &main.bundle_id,
+                &signed,
+                &old,
+                &[app],
+                ExtensionMode::Remove
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn signed_profile_must_include_the_certificate_used() {
+    fn signed_profiles_must_authorize_the_certificate_and_concrete_groups() {
         let temp = Scratch::new(&std::env::temp_dir()).unwrap();
         let bundle = temp.0.join("Example.app");
-        fs::create_dir(&bundle).unwrap();
-        let id = "com.example.app";
-        let mut info = Dictionary::new();
-        info.insert("CFBundleIdentifier".into(), id.into());
-        plist::to_file_xml(bundle.join("Info.plist"), &info).unwrap();
-        let mut profile = sample();
+        let extension = bundle.join("PlugIns/Widget.appex");
+        fs::create_dir_all(&extension).unwrap();
+        let main_id = "com.example.app";
+        let extension_id = "com.example.app.widget";
         let expiry = SystemTime::now() + Duration::from_secs(3600);
-        profile.insert("ExpirationDate".into(), Value::Date(expiry.into()));
-        fs::write(
-            bundle.join("embedded.mobileprovision"),
-            synthetic_cms(&profile),
-        )
-        .unwrap();
+        for (path, id) in [(&bundle, main_id), (&extension, extension_id)] {
+            let mut info = Dictionary::new();
+            info.insert("CFBundleIdentifier".into(), id.into());
+            info.insert("CFBundleExecutable".into(), "Binary".into());
+            plist::to_file_xml(path.join("Info.plist"), &info).unwrap();
+
+            let identifier = format!("TEAM.{id}");
+            let mut profile = sample();
+            profile.insert("ExpirationDate".into(), Value::Date(expiry.into()));
+            let allowed = profile
+                .get_mut("Entitlements")
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap();
+            allowed.insert("application-identifier".into(), identifier.clone().into());
+            allowed.extend(group_claims(&["TEAM.*"], &["group.com.example.app"]));
+            let mut claims = allowed.clone();
+            claims.extend(group_claims(&[&identifier], &["group.com.example.app"]));
+            macho_entitlements::write_signed_fixture(&path.join("Binary"), id, "TEAM", &claims);
+            fs::write(
+                path.join("embedded.mobileprovision"),
+                synthetic_cms(&profile),
+            )
+            .unwrap();
+        }
         let cert = profiles::fingerprint(&[1, 2, 3]);
         let other = profiles::fingerprint(&[4, 5, 6]);
-        assert!(verify_signed(&bundle, "TEAM", "UDID", id, &cert, None).is_ok());
-        assert!(verify_signed(&bundle, "TEAM", "UDID", id, &other, None).is_err());
+        let verify = |fp| verify_signed(&bundle, "TEAM", "UDID", main_id, fp, None).is_ok();
+        assert!(verify(&cert));
+        assert!(!verify(&other));
+
+        let executable = extension.join("Binary");
+        let mut claims = macho_entitlements::read(&executable).unwrap();
+        for group in ["TEAM.*", "OTHER.shared"] {
+            claims.extend(group_claims(&[group], &["group.com.example.app"]));
+            macho_entitlements::write_signed_fixture(&executable, extension_id, "TEAM", &claims);
+            assert!(!verify(&cert), "{group}");
+        }
     }
 
     #[test]
-    fn overwrite_rejects_a_conflicting_installed_identity() {
+    fn overwrite_requires_the_installed_identity_and_matching_data_access() {
         let mut profile = profiles::parse(&synthetic_cms(&sample())).unwrap();
         profile.prefixes.insert("OTHER".into());
-        let mut app = App {
-            id: profile.bundle_id.clone(),
-            name: "Example".into(),
-            version: "1".into(),
-            team: Some("TEAM".into()),
-            development: Some(true),
-            application_identifier: Some("TEAM.com.example.app".into()),
+        let id = "TEAM.com.example.app";
+        let app_groups = &["group.com.example.app"];
+        profile
+            .entitlements
+            .extend(group_claims(&["TEAM.*"], app_groups));
+        let candidate_groups = group_claims(&[id, "TEAM.shared"], app_groups);
+        let mut app = installed_app(&profile, &candidate_groups);
+        let signed = VerifiedIpa {
+            profiles: vec![profile.clone()],
+            main_access_groups: DataAccessGroups::read(&candidate_groups).unwrap(),
         };
-        let candidates = std::slice::from_ref(&profile);
         let accepts = |app| {
             check_overwrite(
                 &profile.bundle_id,
-                candidates,
-                candidates,
+                &signed,
+                std::slice::from_ref(&profile),
                 &[app],
                 ExtensionMode::Separate,
             )
             .is_ok()
         };
         assert!(accepts(app.clone()));
+        for different in [
+            group_claims(&["TEAM.*"], app_groups),
+            group_claims(&["TEAM.shared", id], app_groups),
+            group_claims(&[id, "TEAM.shared"], &[]),
+        ] {
+            assert!(!accepts(installed_app(&profile, &different)));
+        }
+        let mut unknown = app.clone();
+        unknown.access_groups = None;
+        assert!(!accepts(unknown));
         app.team = Some("OTHER".into());
         assert!(!accepts(app.clone()));
         app.team = None;
         app.application_identifier = Some("OTHER.com.example.app".into());
         assert!(!accepts(app.clone()));
         app.application_identifier = None;
-        assert!(accepts(app));
+        assert!(!accepts(app));
+    }
+
+    #[test]
+    fn implicit_default_group_is_equivalent_to_explicit_application_identifier() {
+        let mut profile = profiles::parse(&synthetic_cms(&sample())).unwrap();
+        profile.entitlements.extend(group_claims(&["TEAM.*"], &[]));
+        let signed = VerifiedIpa {
+            profiles: vec![profile.clone()],
+            main_access_groups: DataAccessGroups::read(&group_claims(
+                &["TEAM.com.example.app"],
+                &[],
+            ))
+            .unwrap(),
+        };
+        let app = installed_app(&profile, &Dictionary::new());
+        assert!(
+            check_overwrite(
+                &profile.bundle_id,
+                &signed,
+                std::slice::from_ref(&profile),
+                &[app],
+                ExtensionMode::Separate,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn overwrite_preflight_rejects_unverifiable_nested_apps_before_signing() {
+        let profile = profiles::parse(&synthetic_cms(&sample())).unwrap();
+        let app = installed_app(&profile, &Dictionary::new());
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let bundle = scratch.0.join("Example.app");
+        fs::create_dir_all(bundle.join("Watch/Companion.app")).unwrap();
+        let preflight = |installed| {
+            preflight_overwrite(
+                &bundle,
+                &profile.bundle_id,
+                &profile.team,
+                std::slice::from_ref(&profile),
+                installed,
+                ExtensionMode::Separate,
+            )
+        };
+        assert!(preflight(&[]).is_ok());
+        let reason = preflight(&[app]).unwrap_err().to_string();
+        assert!(reason.contains("无法核对已安装扩展"), "{reason}");
     }
 }

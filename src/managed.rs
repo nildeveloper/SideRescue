@@ -192,6 +192,7 @@ mod tests {
             team: team.map(str::to_owned),
             development,
             application_identifier: None,
+            access_groups: None,
         }
     }
     fn profile(id: &str, team: &str, n: u64) -> Profile {

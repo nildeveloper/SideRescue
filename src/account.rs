@@ -22,6 +22,7 @@ use isideload::{
         builder::{
             ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior, SideloaderBuilder,
         },
+        entitlements::DataAccessGroupError,
         sideloader::SignOptions,
     },
 };
@@ -140,6 +141,9 @@ pub fn safe_error(stage: &str, e: Report) -> Box<dyn std::error::Error + Send + 
         return format!("{stage}。{reason}。").into();
     }
     let reason = e.iter_reports().find_map(|report| {
+        if let Some(error) = report.downcast_current_context::<DataAccessGroupError>() {
+            return Some(format!("签名权限校验失败。{error}"));
+        }
         match report.downcast_current_context::<SideloadError>()? {
             SideloadError::InvalidBundle(_) => Some("IPA 的应用或扩展结构无效".to_owned()),
             SideloadError::AppIdQuota {
@@ -1047,6 +1051,21 @@ pub(crate) mod tests {
         let message = safe_error("准备 App ID", invalid.into()).to_string();
         assert!(message.contains("结构无效"));
         assert!(!message.contains("private-path"));
+    }
+
+    #[test]
+    fn signing_errors_report_group_authorization_without_private_context() {
+        use rootcause::prelude::*;
+
+        let error = Err::<(), _>(report!(DataAccessGroupError::UnauthorizedGroup(
+            "keychain-access-groups",
+        )))
+        .context("private diagnostic context")
+        .unwrap_err();
+        let message = safe_error("签名和生成描述文件", error.into()).to_string();
+        assert!(message.contains("keychain-access-groups"), "{message}");
+        assert!(message.contains("超出了描述文件授权"), "{message}");
+        assert!(!message.contains("private diagnostic context"));
     }
 
     #[test]

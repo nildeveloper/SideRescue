@@ -4,7 +4,10 @@ use apple_codesign_quick::{
     BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner, sign_bundle,
 };
 use isideload::{
-    sideload::{application::Application, cert_identity::CertificateIdentity},
+    sideload::{
+        application::Application, cert_identity::CertificateIdentity,
+        entitlements::DataAccessGroups,
+    },
     util::storage::SideloadingStorage,
 };
 use plist::{Dictionary, Value};
@@ -305,7 +308,7 @@ pub struct Proof {
 }
 
 impl Proof {
-    pub fn verify_bundle(&self, path: &Path, id: &str, raw: &[u8]) -> Result<()> {
+    pub fn verify_bundle(&self, id: &str, raw: &[u8], claims: &Dictionary) -> Result<()> {
         let entitlements = self
             .entitlements
             .get(id)
@@ -313,8 +316,7 @@ impl Proof {
         if profiles::fingerprint(raw) != self.profile_fingerprint {
             return Err("签名产物中的通配描述文件与 Apple 返回的文件不一致".into());
         }
-        let info: Dictionary = plist::from_file(path.join("Info.plist"))?;
-        if executable_entitlements(path, &info)? != *entitlements {
+        if claims != entitlements {
             return Err(format!("{id} 的签名权限与核对结果不一致").into());
         }
         Ok(())
@@ -351,11 +353,12 @@ impl Proof {
         let Some(app) = installed.iter().find(|app| app.id == bundle_id) else {
             return Ok(());
         };
-        let identifier = self
+        let (installed_identifier, installed_groups) = ipa::installed_access(app)?;
+        let expected = self
             .entitlements
             .get(bundle_id)
-            .and_then(|entitlements| entitlements.get(APP_IDENTIFIER))
-            .and_then(Value::as_string);
+            .ok_or("通配签名缺少主 App 的签名权限")?;
+        let identifier = expected.get(APP_IDENTIFIER).and_then(Value::as_string);
         let bytes = ws
             .account_storage("shared-signatures")?
             .retrieve_data(&receipt_key(udid, bundle_id))
@@ -366,13 +369,20 @@ impl Proof {
             || receipt.profile_id != self.profile_id
             || app.development == Some(false)
             || app.team.as_deref().is_some_and(|actual| actual != team)
-            || app.application_identifier.as_deref() != identifier
+            || Some(installed_identifier) != identifier
             || receipt.entitlements_fingerprint != self.entitlements_fingerprint()?
             || !old_profiles
                 .iter()
                 .any(|raw| profiles::fingerprint(raw) == receipt.profile_fingerprint)
         {
             return Err("原有 App 的通配描述文件或签名权限无法核对，无法安全覆盖安装".into());
+        }
+        if !installed_groups
+            .same_effective_groups(&DataAccessGroups::read(expected)?, installed_identifier)
+        {
+            return Err(
+                "已安装 App 的钥匙串组或 App Group 与新签名不同，拒绝覆盖安装以保护原数据".into(),
+            );
         }
         Ok(())
     }
@@ -427,7 +437,6 @@ pub(crate) mod tests {
         profiles::tests::{sample, synthetic_cms},
         storage::Scratch,
     };
-    use apple_codesign_quick::{MachOSigningConfig, sign_macho_data};
     use std::time::Duration;
 
     pub(crate) fn fixture(path: &Path, app_groups: bool) -> Requirements {
@@ -454,36 +463,12 @@ pub(crate) mod tests {
                     Value::Array(vec!["group.com.example.app".into()]),
                 );
             }
-            let mut data = vec![0; 512];
-            // Thin ARM64 Mach-O header, two segments and a code signature command.
-            for (offset, value) in [
-                (0, 0xfeed_facfu32),
-                (4, 0x0100_000c),
-                (12, 2),
-                (16, 3),
-                (20, 160),
-                (32, 0x19),
-                (36, 72),
-                (104, 0x19),
-                (108, 72),
-                (176, 0x1d),
-                (180, 16),
-                (184, 512),
-            ] {
-                data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-            }
-            data[40..46].copy_from_slice(b"__TEXT");
-            data[64..72].copy_from_slice(&16384u64.to_le_bytes());
-            data[80..88].copy_from_slice(&512u64.to_le_bytes());
-            data[112..122].copy_from_slice(b"__LINKEDIT");
-            data[144..152].copy_from_slice(&512u64.to_le_bytes());
-            let executable = folder.join("Binary");
-            let config = MachOSigningConfig::new(id, "SOURCE", &entitlements, None);
-            std::fs::write(
-                &executable,
-                sign_macho_data(&executable, &data, &config).unwrap(),
-            )
-            .unwrap();
+            macho_entitlements::write_signed_fixture(
+                &folder.join("Binary"),
+                id,
+                "SOURCE",
+                &entitlements,
+            );
         }
         Requirements::inspect(path, "com.example.app.TEAM").unwrap()
     }
@@ -551,6 +536,43 @@ pub(crate) mod tests {
                 .qualify(&raw, "com.example.*", "TEAM", "UDID", "another-certificate")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn shared_overwrite_requires_the_receipt_and_actual_main_groups() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let ws = Workspace::open(scratch.0.clone()).unwrap();
+        let id = "com.example.app.TEAM";
+        let requirements = fixture(&scratch.0.join("Example.app"), false);
+        let raw = fixture_profile("com.example.*", vec![1, 2, 3]);
+        let cert = profiles::fingerprint(&[1, 2, 3]);
+        let (proof, _) = requirements
+            .qualify(&raw, "com.example.*", "TEAM", "UDID", &cert)
+            .unwrap();
+        let mut claims = proof.entitlements[id].clone();
+        let app = App {
+            id: id.into(),
+            name: "Example".into(),
+            version: "1".into(),
+            team: Some("TEAM".into()),
+            development: Some(true),
+            application_identifier: Some(format!("TEAM.{id}")),
+            access_groups: Some(DataAccessGroups::read(&claims).unwrap()),
+        };
+        let verify = |app| {
+            proof.check_overwrite(&ws, "TEAM", "UDID", id, &[app], std::slice::from_ref(&raw))
+        };
+        assert!(verify(app.clone()).is_err());
+        proof.save_receipt(&ws, "TEAM", "UDID", id).unwrap();
+        assert!(verify(app.clone()).is_ok());
+        let mut unverifiable = app.clone();
+        unverifiable.access_groups = None;
+        assert!(verify(unverifiable).is_err());
+        let mut different = app;
+        claims.insert(KEYCHAIN_GROUPS.into(), Value::Array(vec!["TEAM.*".into()]));
+        different.access_groups = Some(DataAccessGroups::read(&claims).unwrap());
+        let error = verify(different).unwrap_err().to_string();
+        assert!(error.contains("与新签名不同"), "{error}");
     }
 
     #[test]

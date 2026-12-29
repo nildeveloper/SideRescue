@@ -4,6 +4,7 @@ use idevice::{
     Idevice, IdeviceError,
     afc::{AfcClient, errors::AfcError, opcode::AfcFopenMode},
 };
+use isideload::sideload::entitlements::DataAccessGroups;
 use plist::{Dictionary, Value};
 use rustls::{
     ClientConfig, DigitallySignedStruct, SignatureScheme,
@@ -339,6 +340,8 @@ pub struct App {
     pub team: Option<String>,
     pub development: Option<bool>,
     pub application_identifier: Option<String>,
+    #[serde(skip)]
+    pub access_groups: Option<DataAccessGroups>,
 }
 pub struct Session {
     socket: Socket,
@@ -581,12 +584,12 @@ impl Session {
                 .get("CFBundleShortVersionString")
                 .and_then(Value::as_string)
                 .unwrap_or("");
+            let entitlements = a.get("Entitlements").and_then(Value::as_dictionary);
             let team = a
                 .get("TeamIdentifier")
                 .and_then(Value::as_string)
                 .or_else(|| {
-                    a.get("Entitlements")
-                        .and_then(Value::as_dictionary)
+                    entitlements
                         .and_then(|e| e.get("com.apple.developer.team-identifier"))
                         .and_then(Value::as_string)
                 })
@@ -596,17 +599,14 @@ impl Session {
                 name: name.into(),
                 version: version.into(),
                 team,
-                development: a
-                    .get("Entitlements")
-                    .and_then(Value::as_dictionary)
+                development: entitlements
                     .and_then(|e| e.get("get-task-allow"))
                     .and_then(Value::as_boolean),
-                application_identifier: a
-                    .get("Entitlements")
-                    .and_then(Value::as_dictionary)
+                application_identifier: entitlements
                     .and_then(|e| e.get("application-identifier"))
                     .and_then(Value::as_string)
                     .map(str::to_owned),
+                access_groups: entitlements.and_then(|e| DataAccessGroups::read(e).ok()),
             });
         }
         result.sort_by(|a, b| a.name.cmp(&b.name));

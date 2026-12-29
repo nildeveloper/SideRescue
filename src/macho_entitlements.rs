@@ -1,4 +1,4 @@
-//! Read the entitlement requirements of the staged executable without loading its contents.
+//! Read signing entitlements without loading the entire executable.
 use crate::Result;
 use apple_codesign_quick::signature::{
     CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS, CSMAGIC_EMBEDDED_SIGNATURE,
@@ -161,4 +161,35 @@ fn read_signature(signature: Region<'_>) -> Result<Dictionary> {
         return Err("无法确认 DER 和 plist 声明了相同的签名权限".into());
     }
     Ok(entitlements)
+}
+
+#[cfg(test)]
+pub(crate) fn write_signed_fixture(path: &Path, id: &str, team: &str, claims: &Dictionary) {
+    use apple_codesign_quick::{MachOSigningConfig, sign_macho_data};
+
+    let mut data = vec![0; 512];
+    // Thin ARM64 Mach-O header, two segments and a code signature command.
+    for (offset, value) in [
+        (0, 0xfeed_facfu32),
+        (4, 0x0100_000c),
+        (12, 2),
+        (16, 3),
+        (20, 160),
+        (32, 0x19),
+        (36, 72),
+        (104, 0x19),
+        (108, 72),
+        (176, 0x1d),
+        (180, 16),
+        (184, 512),
+    ] {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    data[40..46].copy_from_slice(b"__TEXT");
+    data[64..72].copy_from_slice(&16384u64.to_le_bytes());
+    data[80..88].copy_from_slice(&512u64.to_le_bytes());
+    data[112..122].copy_from_slice(b"__LINKEDIT");
+    data[144..152].copy_from_slice(&512u64.to_le_bytes());
+    let config = MachOSigningConfig::new(id, team, claims, None);
+    std::fs::write(path, sign_macho_data(path, &data, &config).unwrap()).unwrap();
 }

@@ -1374,6 +1374,16 @@ impl Engine {
                 return Err("IPA 含有其他独立签名的子 App，无法只签主 App".into());
             }
         }
+        if shared.is_none() {
+            ipa::preflight_overwrite(
+                &staged.path,
+                &expected_id,
+                &team,
+                &old,
+                &apps,
+                extension_mode,
+            )?;
+        }
         let namespace = self.account()?.signing_namespace()?;
         let storage = self.ws.account_storage(&namespace)?;
         let view = self.state.clone();
@@ -1397,7 +1407,7 @@ impl Engine {
                 .await?;
             (path, certificate, None)
         };
-        self.message("正在核对签名后的描述文件…");
+        self.message("正在核对签名后的描述文件和权限…");
         let signed = ipa::verify_signed(
             &path,
             &team,
@@ -1414,7 +1424,7 @@ impl Engine {
         let view = SignedView {
             id: storage::random_id()?,
             bundle_id: expected_id,
-            profiles: signed,
+            profiles: signed.profiles,
             extension_mode,
         };
         self.signed = Some(Signed {

@@ -20,12 +20,10 @@ use crate::{
 
 use std::path::PathBuf;
 
-use apple_codesign_quick::ProvisioningProfile;
 #[cfg(feature = "install")]
 use crate::{dev::devices::DevicesApi, util::device::IdeviceInfo};
 #[cfg(feature = "install")]
 use idevice::provider::IdeviceProvider;
-use plist::Dictionary;
 use rootcause::{option_ext::OptionExt, prelude::*};
 use tracing::info;
 use x509_cert::Certificate;
@@ -198,21 +196,15 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             .download_team_provisioning_profile(&team, &main_app_id, None)
             .await?;
 
-        let mut provisioning_profiles: Vec<(String, Profile, Dictionary)> = Vec::new();
+        let mut provisioning_profiles: Vec<(String, Profile)> = Vec::new();
 
         match extensions_behavior {
             ExtensionsBehavior::ReuseMain => {
-                // For each extension bundle id, push the main provisioning profile and entitlements to the provisioning_profiles vector
-                let main_entitlements =
-                    ProvisioningProfile::parse(main_provisioning_profile.encoded_profile.as_ref())?
-                        .entitlements()
-                        .clone();
                 let extensions = app.bundle.app_extensions();
                 for ext in extensions {
                     provisioning_profiles.push((
                         ext.bundle_identifier().unwrap_or_default().to_string(),
                         main_provisioning_profile.clone(),
-                        main_entitlements.clone(),
                     ));
                 }
             }
@@ -232,11 +224,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
                             bundle_id
                         ))?;
 
-                    let parsed_profile =
-                        ProvisioningProfile::parse(profile.encoded_profile.as_ref())?;
-                    let entitlements = parsed_profile.entitlements().clone();
-
-                    provisioning_profiles.push((bundle_id, profile, entitlements));
+                    provisioning_profiles.push((bundle_id, profile));
                 }
             }
         }
@@ -268,7 +256,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             &mut app,
             &cert_identity,
             &main_provisioning_profile,
-            &mut provisioning_profiles,
+            &provisioning_profiles,
             &special,
             &team,
             progress_callback,
