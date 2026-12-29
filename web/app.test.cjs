@@ -152,8 +152,9 @@ test('installation retry requires readback, a matching signed package, and confi
   await vm.runInContext(`(async () => {
     state = {
       inventory_complete: false,
-      signed: { id: 'signed-package', bundle_id: 'example.app' },
-      pending_installs: [{ bundle_id: 'example.app', version: null }, { bundle_id: 'other.app', version: '1.0' }],
+      selected_team: 'TEAM',
+      signed: { id: 'signed-package', bundle_id: 'example.app.TEAM' },
+      pending_installs: [{ bundle_id: 'example.app.TEAM', version: null }, { bundle_id: 'other.app.TEAM', version: '1.0' }],
     };
     const list = el('pending-install-list');
     renderPendingInstalls(state);
@@ -166,7 +167,7 @@ test('installation retry requires readback, a matching signed package, and confi
     const [retry, cleanup] = list.children[0].children[1].children;
     assert.equal(retry.textContent, '清理并重试安装');
     assert.equal(cleanup.textContent, '仅清理暂存');
-    assert.equal(list.children[1].children[1].children.length, 1);
+    assert.equal(list.children[1].children[1].children[0].textContent, '重新选择 IPA');
 
     let accepted = false;
     const requests = [];
@@ -180,9 +181,25 @@ test('installation retry requires readback, a matching signed package, and confi
 
     state.signed = null;
     renderPendingInstalls(state);
-    const [cleanupOnly] = list.children[0].children[1].children;
+    const [chooseIpa, cleanupOnly] = list.children[0].children[1].children;
+    const navigation = [];
+    goTo = (tab, target) => navigation.push([tab, target]);
+    el('ipa-file').click = () => navigation.push('picker');
+    assert.equal(chooseIpa.textContent, '重新选择 IPA');
+    assert.match(list.children[0].children[0].children[1].textContent, /当前没有可用的签名包/);
+    chooseIpa.onclick();
+    assert.deepEqual(navigation, [['apps', 'ipa-install'], 'picker']);
+    assert.equal(requests.length, 1);
+
+    state.ipa = { bundle_id: 'example.app' };
+    renderPendingInstalls(state);
+    const [continueSigning] = list.children[0].children[1].children;
+    el('sign').focus = () => navigation.push('sign');
+    assert.equal(continueSigning.textContent, '继续签名');
+    continueSigning.onclick();
+    assert.deepEqual(navigation.slice(-2), [['apps', 'ipa-install'], 'sign']);
     await cleanupOnly.onclick();
-    assert.deepEqual(requests[1], { action: 'acknowledge_install', bundle_id: 'example.app', confirm: true });
+    assert.deepEqual(requests[1], { action: 'acknowledge_install', bundle_id: 'example.app.TEAM', confirm: true });
   })()`, context);
 });
 

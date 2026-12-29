@@ -283,6 +283,7 @@ function renderPendingRefresh(pending){
  for(const [id,verified] of Object.entries(pending.profiles||{}))list.append(row(id,null,verified?'已读回':'待确认'));
 }
 function installPending(s){return s.pending_installs?.some(p=>p.bundle_id===s.signed?.bundle_id);}
+function ipaTarget(s){return s.ipa&&s.selected_team?s.ipa.bundle_id+'.'+s.selected_team:'';}
 async function confirmInstall(signed,retry=false){
  const message=signed.bundle_id+'\n'+
   (retry?'请确认 iPhone 上的上次安装已经结束。将清理设备暂存并使用当前签名包重试。\n':'')+
@@ -299,22 +300,32 @@ function renderPendingInstalls(s){
  show('read-install',!s.inventory_complete);
  setText('pending-install-hint',s.inventory_complete?'请在 iPhone 确认上次安装已经结束。':'先读回设备清单，核对安装结果。');
  const list=el('pending-install-list');list.replaceChildren();
+ const importedTarget=ipaTarget(s);
  for(const install of installs){
-  const detail=s.inventory_complete?(install.version===null?'设备清单无此 App':'设备版本 '+install.version):null;
-  const item=row(install.bundle_id,detail);
+  const signed=s.signed?.bundle_id===install.bundle_id?s.signed:null;
+  const imported=importedTarget===install.bundle_id;
+  const version=install.version===null?'设备清单无此 App':'设备版本 '+install.version;
+  const recovery=signed?'':imported?'原始 IPA 已导入，签名后可重试':'当前没有可用的签名包';
+  const item=row(install.bundle_id,s.inventory_complete?[version,recovery].filter(Boolean).join(' · '):null);
   if(s.inventory_complete){
-   const signed=s.signed?.bundle_id===install.bundle_id?s.signed:null;
    const actions=document.createElement('div');actions.className='install-actions';
+   const retry=document.createElement('button');retry.className='primary action';
    if(signed){
-    const retry=document.createElement('button');retry.className='primary action';retry.textContent='清理并重试安装';
+    retry.textContent='清理并重试安装';
     retry.onclick=()=>confirmInstall(signed,true);
-    actions.append(retry);
+   }else{
+    retry.textContent=imported?'继续签名':'重新选择 IPA';
+    retry.onclick=()=>{
+     goTo('apps','ipa-install');
+     if(imported)el('sign').focus();
+     else el('ipa-file').click();
+    };
    }
-   const button=document.createElement('button');button.className='secondary action';button.textContent=signed?'仅清理暂存':'确认并清理';
+   const button=document.createElement('button');button.className='secondary action';button.textContent='仅清理暂存';
    button.onclick=async()=>{
     if(await confirmAction('清理安装暂存',install.bundle_id+'\n请确认 iPhone 上的安装已经结束。','确认并清理'))await act({action:'acknowledge_install',bundle_id:install.bundle_id,confirm:true});
    };
-   actions.append(button);
+   actions.append(retry,button);
    item.append(actions);
   }
   list.append(item);
@@ -366,7 +377,7 @@ function render(s){
  setText('profile-hint',s.profile_parse_failures?'存在未解析描述文件；保守续签将停止。':'只读历史清单，不等同于实际签名有效期。');
  tip('profile-hint',s.profile_parse_failures?'warn':'info');
  changed('pending-refresh',s.pending_refresh,()=>renderPendingRefresh(s.pending_refresh));
- changed('pending-installs',[s.pending_installs,s.inventory_complete,s.signed?.id],()=>renderPendingInstalls(s));
+ changed('pending-installs',[s.pending_installs,s.inventory_complete,s.signed?.id,ipaTarget(s)],()=>renderPendingInstalls(s));
  changed('apps',[s.managed_apps,s.selected_team,s.logged_in,s.inventory_complete,s.profile_parse_failures,!!s.pending_refresh,s.refresh_report?.status,s.refresh_report?.id],renderApps);
  updateAppCountdowns();
  changed('profiles',s.profiles,renderProfiles);
@@ -387,7 +398,7 @@ function render(s){
  if(!s.ipa&&fileFeedback.ipa?.tone==='good')delete fileFeedback.ipa;
  changed('ipa',[s.ipa,s.selected_team],()=>{
   setText('ipa-info',s.ipa?s.ipa.name+' · '+s.ipa.bundle_id+' · '+s.ipa.extensions+' 个扩展':'尚未导入 IPA');
-  el('expected-id').value=s.ipa&&s.selected_team?s.ipa.bundle_id+'.'+s.selected_team:'';
+  el('expected-id').value=ipaTarget(s);
   el('embed-private-key').checked=false;
   el('extension-mode').value='separate';
  });

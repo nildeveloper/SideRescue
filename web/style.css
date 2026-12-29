@@ -59,7 +59,7 @@ button#connection:not(.good){color:var(--warn);background:var(--warn-bg);border-
 .report.info,.report.good,.report.warn,.report.error{border-color:var(--tone-line);border-left:3px solid var(--tone)}
 .report #refresh-title{color:var(--tone,var(--ink))}
 .report progress{accent-color:var(--tone,var(--accent))}
-.pairing-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.pairing-heading strong{font-size:15px}.panel.confirmation,#refresh-report,#pairing-panel{scroll-margin-top:120px}
+.pairing-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.pairing-heading strong{font-size:15px}.panel.confirmation,#refresh-report,#pairing-panel,#ipa-install{scroll-margin-top:120px}
 .section-heading{display:flex;justify-content:space-between;align-items:end;margin-top:18px;gap:10px}
 .section-heading h2{margin:4px 0 9px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:19px;padding:16px;margin:0 0 12px}

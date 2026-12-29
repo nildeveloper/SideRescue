@@ -426,6 +426,8 @@ struct ImportedIpa {
     source: IpaSource,
     info: IpaInfo,
 }
+const SIGNED_INSTALL_WINDOW: Duration = Duration::from_secs(15 * 60);
+
 struct Signed {
     view: SignedView,
     _scratch: Scratch,
@@ -434,7 +436,7 @@ struct Signed {
     udid: String,
     certificate_fingerprint: String,
     shared: Option<wildcard::Proof>,
-    created: Instant,
+    expires_at: Instant,
 }
 #[derive(Default)]
 pub struct RefreshOptions {
@@ -580,9 +582,19 @@ impl Engine {
         })
     }
 
-    fn complete(&self, result: Result<()>) {
+    fn complete(&mut self, result: Result<()>) {
         *lock(&self.otp) = None;
+        let expired = self
+            .signed
+            .as_ref()
+            .is_some_and(|signed| signed.expires_at <= Instant::now());
+        if expired {
+            self.signed = None;
+        }
         let mut s = lock(&self.state);
+        if expired {
+            s.signed = None;
+        }
         s.busy = false;
         s.otp = None;
         if let Err(e) = result {
@@ -1413,7 +1425,7 @@ impl Engine {
             udid: info.udid,
             certificate_fingerprint,
             shared,
-            created: Instant::now(),
+            expires_at: Instant::now() + SIGNED_INSTALL_WINDOW,
         });
         let mut s = lock(&self.state);
         s.signed = Some(view);
@@ -1424,11 +1436,14 @@ impl Engine {
         if !confirm {
             return Err("explicit install confirmation required".into());
         }
-        let signed = self.signed.as_ref().ok_or("请先签名 IPA")?;
+        let signed = self
+            .signed
+            .as_ref()
+            .ok_or("当前没有可用的签名包，请导入 IPA 并签名")?;
         if signed.view.id != id {
             return Err("签名产物已变化，请重新确认".into());
         }
-        if signed.created.elapsed() > Duration::from_secs(900) {
+        if signed.expires_at <= Instant::now() {
             self.signed = None;
             lock(&self.state).signed = None;
             return Err("签名产物已过期，请重新导入 IPA 后签名".into());
@@ -1514,6 +1529,9 @@ impl Engine {
                 let cleared = !requested
                     && d.cleanup_staging(&nonce).await.is_ok()
                     && pending.clear(&self.ws, &udid, &bundle_id).is_ok();
+                if let Some(signed) = self.signed.as_mut() {
+                    signed.expires_at = Instant::now() + SIGNED_INSTALL_WINDOW;
+                }
                 let mut s = lock(&self.state);
                 if !cleared {
                     s.inventory.device = Some(d.info.clone());
@@ -1861,7 +1879,7 @@ mod tests {
             udid: "device".into(),
             certificate_fingerprint: "synthetic".into(),
             shared: None,
-            created: Instant::now(),
+            expires_at: Instant::now() + SIGNED_INSTALL_WINDOW,
         });
         for (id, confirm, retry, expected) in [
             ("stale-id", true, false, "变化"),
