@@ -68,6 +68,12 @@ button#connection:not(.good){color:var(--warn);background:var(--warn-bg);border-
 .row:last-child{border-bottom:0}
 .row .copy{flex:1;min-width:0}.row .copy strong{font-size:15px;font-weight:600;display:block}.row .copy small{display:block;line-height:1.5;color:var(--muted);font-size:12px;margin-top:4px}
 .row .value{font-size:13px;color:var(--muted);text-align:right;max-width:40%}
+.cert-flags{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.cert-flags .pill{padding:3px 8px;font-size:12px;line-height:1.4}
+.cert-flags .good{font-weight:600}
+.cert-flags .imported{color:var(--info);background:var(--info-bg);border-color:var(--info-line)}
+.cert-flags .invalid{color:var(--error);background:var(--error-bg);border-color:var(--error-line)}
+#restore-signing-identity{margin:0 0 12px}
 #pending-install-list .row{display:block}
 .install-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .install-actions button{width:auto;margin:0}

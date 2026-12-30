@@ -90,7 +90,8 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # A corrected tag still builds artifacts. Replace existing release assets explicitly.
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -42,6 +42,8 @@ use std::{
 use x509_cert::der::Encode;
 use zeroize::Zeroizing;
 
+mod certificates;
+pub use certificates::PortalView;
 pub(crate) mod p12;
 
 /// Built-in HTTPS V3 endpoints. SideStore entries checked against
@@ -288,30 +290,6 @@ impl From<&DeveloperTeam> for Team {
     }
 }
 #[derive(Clone, Serialize)]
-pub struct Cert {
-    pub fingerprint: Option<String>,
-    pub serial: Option<String>,
-    pub name: String,
-    pub expires: Option<String>,
-    pub status: Option<String>,
-    pub active: bool,
-}
-impl From<&DevelopmentCertificate> for Cert {
-    fn from(c: &DevelopmentCertificate) -> Self {
-        Self {
-            fingerprint: c
-                .cert_content
-                .as_ref()
-                .map(|v| profiles::fingerprint(v.as_ref())),
-            serial: c.serial_number.clone(),
-            name: c.name.clone().unwrap_or_default(),
-            expires: c.expiration_date.map(|d| d.to_xml_format()),
-            status: c.status.clone(),
-            active: c.is_active(),
-        }
-    }
-}
-#[derive(Clone, Serialize)]
 pub struct Identifier {
     pub id: String,
     pub name: String,
@@ -325,14 +303,6 @@ impl From<&AppId> for Identifier {
             expires: a.expiration_date.map(|v| v.to_xml_format()),
         }
     }
-}
-#[derive(Clone, Serialize)]
-pub struct PortalView {
-    pub team: Team,
-    pub certs: Vec<Cert>,
-    pub ids: Vec<Identifier>,
-    pub max_ids: Option<u64>,
-    pub available_ids: Option<i64>,
 }
 pub struct Account {
     pub dev: DeveloperSession,
@@ -381,6 +351,7 @@ impl Registration {
 }
 
 const P12_SELECTION: &str = "selected_p12_certificate";
+const LEGACY_SELECTION: &str = "imported_certificate";
 
 fn p12_key_slot(fingerprint: &str) -> String {
     format!("p12/{fingerprint}/key")
@@ -396,14 +367,20 @@ fn save_p12_key(storage: &Storage, fingerprint: &str, key: &RsaPrivateKey) -> Re
         .map_err(|_| "无法启用导入的签名身份".into())
 }
 
+fn read_signing_key(storage: &Storage, slot: &str) -> Result<Option<RsaPrivateKey>> {
+    let Some(data) = storage
+        .retrieve_data(slot)
+        .map_err(|_| "无法读取签名私钥")?
+    else {
+        return Ok(None);
+    };
+    RsaPrivateKey::from_pkcs8_der(&Zeroizing::new(data))
+        .map(Some)
+        .map_err(|_| "本地签名私钥无效".into())
+}
+
 fn load_signing_key(storage: &Storage, slot: &str) -> Result<RsaPrivateKey> {
-    let raw = Zeroizing::new(
-        storage
-            .retrieve_data(slot)
-            .map_err(|_| "无法读取签名私钥")?
-            .ok_or("没有已保存的签名私钥")?,
-    );
-    RsaPrivateKey::from_pkcs8_der(&raw).map_err(|_| "本地签名私钥无效".into())
+    read_signing_key(storage, slot)?.ok_or_else(|| "没有已保存的签名私钥".into())
 }
 
 fn pinned_signing_key(
@@ -419,7 +396,7 @@ fn pinned_signing_key(
     }
     // Existing certificate selections use the original local key slot.
     storage
-        .retrieve("imported_certificate")
+        .retrieve(LEGACY_SELECTION)
         .map_err(|_| "无法读取原签名身份")?
         .map(|fingerprint| Ok((fingerprint, load_signing_key(storage, local_slot)?)))
         .transpose()
@@ -602,26 +579,6 @@ impl Account {
             .cloned()
             .ok_or_else(|| "select a developer team first".into())
     }
-    pub async fn portal(&mut self) -> Result<PortalView> {
-        let t = self.team()?;
-        let certs = self
-            .dev
-            .list_all_development_certs(&t, None)
-            .await
-            .map_err(|e| safe_error("List certificates", e))?;
-        let ids = self
-            .dev
-            .list_app_ids(&t, None)
-            .await
-            .map_err(|e| safe_error("List App IDs", e))?;
-        Ok(PortalView {
-            team: Team::from(&t),
-            certs: certs.iter().map(Cert::from).collect(),
-            ids: ids.app_ids.iter().map(Identifier::from).collect(),
-            max_ids: ids.max_quantity,
-            available_ids: ids.available_quantity,
-        })
-    }
     pub async fn fresh_profiles(
         &mut self,
         ids: &[String],
@@ -694,17 +651,19 @@ impl Account {
         format!("{}/key", profiles::fingerprint(self.email.as_bytes()))
     }
 
-    async fn matching_identity(
-        &mut self,
+    async fn ios_certificates(&mut self) -> Result<Vec<DevelopmentCertificate>> {
+        let team = self.team()?;
+        self.dev
+            .list_ios_certs(&team)
+            .await
+            .map_err(|e| safe_error("查询开发证书", e))
+    }
+
+    fn matching_identity(
+        certs: &[DevelopmentCertificate],
         key: RsaPrivateKey,
         fingerprint: Option<&str>,
     ) -> Result<CertificateIdentity> {
-        let team = self.team()?;
-        let certs = self
-            .dev
-            .list_ios_certs(&team)
-            .await
-            .map_err(|e| safe_error("查询开发证书", e))?;
         let candidates = certs.iter().filter(|c| {
             fingerprint.is_none_or(|fp| {
                 c.cert_content
@@ -731,7 +690,9 @@ impl Account {
     ) -> Result<CertificateIdentity> {
         let slot = self.key_slot();
         match pinned_signing_key(storage, &slot)? {
-            Some((fingerprint, key)) => self.matching_identity(key, Some(&fingerprint)).await,
+            Some((fingerprint, key)) => {
+                Self::matching_identity(&self.ios_certificates().await?, key, Some(&fingerprint))
+            }
             None if allow_request => {
                 let team = self.team()?;
                 CertificateIdentity::retrieve(
@@ -746,8 +707,8 @@ impl Account {
                 .map_err(|e| safe_error("准备开发证书", e))
             }
             None => {
-                self.matching_identity(load_signing_key(storage, &slot)?, None)
-                    .await
+                let key = load_signing_key(storage, &slot)?;
+                Self::matching_identity(&self.ios_certificates().await?, key, None)
             }
         }
     }
@@ -757,11 +718,14 @@ impl Account {
         storage: &Storage,
         data: &[u8],
         password: &str,
-    ) -> Result<()> {
+    ) -> Result<PortalView> {
+        let team = Team::from(&self.team()?);
         let imported = p12::parse(data, password)?;
         let fp = &imported.fingerprint;
-        let identity = self.matching_identity(imported.key, Some(fp)).await?;
-        save_p12_key(storage, fp, &identity.private_key)
+        let certs = self.ios_certificates().await?;
+        let identity = Self::matching_identity(&certs, imported.key, Some(fp))?;
+        save_p12_key(storage, fp, &identity.private_key)?;
+        Ok(self.certificate_view(team, certs, storage))
     }
 
     pub fn restore_signing_identity(storage: &Storage) -> Result<bool> {

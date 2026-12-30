@@ -47,6 +47,7 @@ function renderFiles(){
 function goTo(tab,target){
  for(const b of document.querySelectorAll('[data-tab]')){const active=b.dataset.tab===tab;b.classList.toggle('active',active);b.setAttribute('aria-current',active?'page':'false');show(b.dataset.tab+'-panel',active);}
  if(target)el(target).scrollIntoView({block:'start',behavior:'auto'});else window.scrollTo(0,0);
+ if(tab==='certs'&&online&&state?.selected_team&&!state.portal&&!state.busy&&!pending&&!operation)act({action:'portal'});
 }
 function canSkipRestore(){return online&&state?.busy&&state.task_kind==='restore_session'&&!state.task_request_id;}
 function renderFeedback(){
@@ -98,6 +99,10 @@ function observeOperation(s){
    if(current.kind==='ipa')el('embed-private-key').checked=false;
   }
   fileFeedback[current.kind]={tone:s.error?'error':'good',message:s.message};
+ }
+ if(current.kind==='import_certificate'){
+  if(!s.p12_import_ready)delete fileFeedback.certificate;
+  if(!s.error)goTo('certs');
  }
  if(!s.error&&current.kind==='sign'&&s.signed)goTo('apps','signed');
  if(current.kind==='refresh'&&s.refresh_report)goTo('apps','refresh-report');
@@ -404,10 +409,51 @@ function renderRefresh(){
   list.append(row(p.bundle_id,date(report.previous_expirations[p.bundle_id])+' → '+date(p.expiration),result));
  }
 }
+function certificateRow(cert){
+ const serial=cert.serial?'序列号 '+cert.serial:cert.fingerprint?'指纹 '+cert.fingerprint.slice(0,12):'';
+ const expires=cert.expires&&new Date(cert.expires);
+ const expiry=expires&&Number.isFinite(expires.valueOf())?expires.toLocaleDateString('zh-CN')+' 到期':'到期日未知';
+ const item=row(cert.name||'开发证书',[serial,expiry].filter(Boolean).join(' · '));
+ const flags=document.createElement('div');flags.className='cert-flags';
+ function badge(text,tone=''){
+  const span=document.createElement('span');span.className='pill '+tone;span.textContent=text;flags.append(span);
+ }
+ if(!cert.active)badge('无效或未知');
+ else if(cert.current&&cert.local_key==='available')badge('当前使用','good');
+ if(cert.p12_imported)badge('P12 导入','imported');
+ if(cert.local_key==='available')badge('本地私钥可用');
+ else if(cert.local_key==='missing')badge('本地无私钥');
+ else if(cert.local_key==='invalid')badge('本地私钥异常','invalid');
+ else badge('私钥状态未知');
+ item.children[0].append(flags);
+ return item;
+}
+function renderCertificates(s){
+ const portal=s.portal?.team.id===s.selected_team?s.portal:null;
+ const active=el('cert-list'),history=el('cert-history'),ids=el('id-list');
+ active.replaceChildren();history.replaceChildren();ids.replaceChildren();
+ show('restore-signing-identity',!!s.selected_team&&s.p12_selected);
+ const issue=portal?.signing_issue;
+ show('cert-issue',!!issue);setText('cert-issue',issue||'');
+ if(!portal){
+  setText('cert-hint',s.p12_selected?'已选择 P12，刷新后可核对证书和本地私钥。':'查看当前团队的开发证书和本地私钥状态。');
+  empty(active,s.selected_team?'点击刷新获取证书':'登录并选择开发者团队后查看证书');
+  empty(history,'暂无资料');empty(ids,'暂无 App ID');return;
+ }
+ const valid=portal.certs.filter(c=>c.active).sort((a,b)=>Number(b.current)-Number(a.current));
+ const inactive=portal.certs.filter(c=>!c.active);
+ setText('cert-hint',portal.team.name+' · '+valid.length+' 张有效开发证书');
+ if(!valid.length)empty(active,'没有有效开发证书');
+ if(!inactive.length)empty(history,'暂无历史证书');
+ for(const cert of valid)active.append(certificateRow(cert));
+ for(const cert of inactive)history.append(certificateRow(cert));
+ if(!portal.ids?.length)empty(ids,portal.ids?'没有 App ID':'刷新后查看 App ID 和额度');
+ for(const v of portal.ids||[])ids.append(row(v.name||v.id,v.id,date(v.expires)));
+}
 function renderP12(s){
  const plain=s.p12_import_ready&&s.p12_unprotected;
  tip('p12-status',plain?'warn':'info');
- setText('p12-status',plain?'这份 P12 的私钥未加密，无需输入密码。请勿分享原文件，导入后可生成加密备份。':s.p12_import_ready?'P12 已暂存，输入密码后导入并启用。':'导入当前团队的有效 RSA 签名证书并用于后续签名。');
+ setText('p12-status',plain?'这份 P12 的私钥未加密，无需输入密码。请勿分享原文件，导入后可生成加密备份。':s.p12_import_ready?'P12 已暂存，输入密码后导入并启用。':s.p12_selected?'已选择 P12，后续签名和备份使用该身份。':'导入当前团队的有效 RSA 签名证书并用于后续签名。');
  show('p12-password-label',!plain);
  if(plain)el('p12-password').value='';
  show('download-p12',!!s.p12_export_id);
@@ -437,15 +483,7 @@ function render(s){
  changed('apps',[s.managed_apps,s.selected_team,s.logged_in,s.inventory_complete,s.profile_parse_failures,!!s.pending_refresh,s.refresh_report?.status,s.refresh_report?.id],renderApps);
  updateAppCountdowns();
  changed('profiles',s.profiles,renderProfiles);
- changed('portal',s.portal,()=>{
-   const c=el('cert-list'),h=el('cert-history'),a=el('id-list');c.replaceChildren();h.replaceChildren();a.replaceChildren();
-   if(!s.portal){setText('cert-hint','仅显示当前开发者团队的有效证书。');empty(c,'选择团队后刷新证书');empty(h,'暂无资料');empty(a,'暂无 App IDs');return;}
-   const active=s.portal.certs.filter(v=>v.active),history=s.portal.certs.filter(v=>!v.active);
-   setText('cert-hint',s.portal.team.name+' · '+active.length+' 张有效开发证书');
-   if(!active.length)empty(c,'没有有效开发证书');if(!history.length)empty(h,'暂无历史证书');
-   for(const v of s.portal.certs)(v.active?c:h).append(row(v.name||v.serial||'开发证书',(v.serial||'')+' · '+date(v.expires),v.active?'日期有效':'无效/未知','◇'));
-   if(!s.portal.ids.length)empty(a,'没有 App IDs');for(const v of s.portal.ids)a.append(row(v.name||v.id,v.id,date(v.expires)));
- });
+ changed('portal',[s.portal,s.selected_team,s.p12_selected],()=>renderCertificates(s));
  renderP12(s);
  show('login-box',!s.logged_in);show('account-box',s.logged_in);
  show('restore-box',!s.logged_in&&s.session==='saved');show('clear-session',!s.logged_in&&s.session!=='missing');
@@ -496,9 +534,10 @@ function updateButtons(){
  const busy=!online||pending||!!operation||!!state?.busy;
  for(const b of document.querySelectorAll('.action'))b.disabled=busy;
  if(!state)return;
- for(const id of ['portal','select-team'])el(id).disabled=busy||!state.logged_in;
+ el('select-team').disabled=busy||!state.logged_in;
+ el('portal').disabled=busy||!state.selected_team;
  el('import-p12').disabled=busy||!state.selected_team||!state.p12_import_ready;
- el('restore-signing-identity').disabled=busy||!state.selected_team;
+ el('restore-signing-identity').disabled=busy||!state.selected_team||!state.p12_selected;
  el('export-p12').disabled=busy||!state.selected_team;
  el('download-p12').disabled=busy||!state.p12_export_id;
  el('inventory').disabled=busy||!state.paired;

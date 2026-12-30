@@ -62,8 +62,10 @@
 </section>
 <section id="certs-panel" class="tab-panel" hidden>
 <div class="section-heading"><h2>开发证书</h2><button id="portal" class="plain action">刷新</button></div>
-<p class="hint" id="cert-hint">仅显示当前开发者团队的有效证书。</p>
+<p class="hint" id="cert-hint">选择开发者团队后查看签名身份。</p>
+<p class="hint tip warn" id="cert-issue" role="status" hidden></p>
 <div class="panel list" id="cert-list"></div>
+<button id="restore-signing-identity" class="plain action" hidden>切回原签名身份</button>
 <details class="panel"><summary>历史证书</summary><div id="cert-history"></div></details>
 <h2>证书备份</h2>
 <section class="panel">
@@ -73,7 +75,6 @@
 <button id="upload-p12" class="secondary action">暂存 P12</button>
 <label id="p12-password-label">导入密码<input id="p12-password" type="password" autocomplete="off"></label>
 <button id="import-p12" class="primary action">导入并启用</button>
-<button id="restore-signing-identity" class="plain action">切回原签名身份</button>
 <label>导出密码（至少 8 字符）<input id="export-password" type="password" autocomplete="new-password"></label>
 <button id="export-p12" class="secondary action">生成加密 P12</button>
 <button id="download-p12" class="primary action" hidden>下载证书备份</button>

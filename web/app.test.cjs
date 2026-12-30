@@ -511,3 +511,65 @@ test('the login form submits and remembers its custom Anisette URL', () => {
     assert.equal(request.server, selection.value);
   `, context);
 });
+
+test('certificate list separates the active identity, P12 history and local key state', () => {
+  const { context } = loadApp();
+  vm.runInContext(`
+    const local = {serial:'01',name:'same',active:true,local_key:'available',current:false};
+    const p12 = {...local,serial:'02',current:true,p12_imported:true};
+    const unavailable = {...local,serial:'03',local_key:'missing'};
+    const invalid = {...p12,serial:'04',active:false,local_key:'invalid'};
+    const unknown = {active:false};
+    const portal = {team:{id:'TEAM',name:'Example'},certs:[local,p12,unavailable,invalid,unknown],ids:null};
+    const view = {selected_team:'TEAM',portal,p12_selected:true};
+    const list=el('cert-list'),history=el('cert-history');
+    const flags=item=>item.children[0].children.at(-1).children.map(v=>v.textContent).join('|');
+    renderCertificates(view);
+    assert.equal(list.children.length,3);
+    assert.equal(history.children.length,2);
+    assert.equal(flags(list.children[0]),'当前使用|P12 导入|本地私钥可用');
+    assert.equal(flags(list.children[1]),'本地私钥可用');
+    assert.equal(flags(list.children[2]),'本地无私钥');
+    assert.equal(flags(history.children[0]),'无效或未知|P12 导入|本地私钥异常');
+    assert.match(flags(history.children[1]),/私钥状态未知/);
+    assert.equal(el('restore-signing-identity').hidden,false);
+    assert.match(el('id-list').children[0].textContent,/刷新/);
+    p12.current=false;
+    local.current=true;
+    view.p12_selected=false;
+    renderCertificates(view);
+    assert.equal(flags(list.children[0]),'当前使用|本地私钥可用');
+    assert.equal(flags(list.children[1]),'P12 导入|本地私钥可用');
+    assert.equal(el('restore-signing-identity').hidden,true);
+    portal.signing_issue='多张证书';
+    local.current=false;
+    renderCertificates(view);
+    assert.equal(el('cert-issue').textContent,'多张证书');
+    assert.equal(el('cert-issue').hidden,false);
+    renderCertificates({...view,selected_team:'OTHER'});
+    assert.equal(el('cert-issue').hidden,true);
+    assert.equal(list.children.length,1);
+    assert.match(list.children[0].textContent,/刷新/);
+    assert.equal(history.children.length,1);
+  `, context);
+});
+
+test('opening certificates only loads missing team data while idle', () => {
+  const { context } = loadApp();
+  vm.runInContext(`
+    window.scrollTo=()=>{};
+    let calls=0;
+    act=body=>{assert.equal(body.action,'portal');calls++;};
+    state={selected_team:'TEAM',busy:false};
+    goTo('certs');
+    online=true;
+    goTo('certs');
+    state.portal={};
+    goTo('certs');
+    state.portal=null; state.busy=true;
+    goTo('certs');
+    state.busy=false; state.selected_team=null;
+    goTo('certs');
+    assert.equal(calls,1);
+  `, context);
+});

@@ -108,6 +108,7 @@ pub struct View {
     pub pending_installs: Vec<InstallReadback>,
     pub p12_import_ready: bool,
     pub p12_unprotected: bool,
+    pub p12_selected: bool,
     pub p12_export_id: Option<String>,
     pub signed: Option<SignedView>,
 }
@@ -688,12 +689,15 @@ impl Engine {
     }
 
     fn activate_account(&mut self, account: Account, message: &str) {
+        let p12_selected = account.has_selected_p12(&self.ws);
         {
             let mut s = lock(&self.state);
             s.logged_in = true;
             s.session = session_cache::CacheState::Saved;
             s.teams = account.teams.iter().map(Team::from).collect();
             s.selected_team = account.selected.clone();
+            s.portal = None;
+            s.p12_selected = p12_selected;
             s.message = message.into();
         }
         self.account = Some(account);
@@ -799,6 +803,7 @@ impl Engine {
                     s.session = session;
                     s.teams.clear();
                     s.selected_team = None;
+                    s.p12_selected = false;
                     s.portal = None;
                     s.message = "已退出账号并清除本地会话。".into();
                     cleared.map_err(|e| format!("已退出账号。{e}"))?;
@@ -812,17 +817,27 @@ impl Engine {
                         account.selected = previous;
                         return Err(e);
                     }
+                    let p12_selected = account.has_selected_p12(&self.ws);
                     self.invalidate();
                     let mut s = lock(&self.state);
                     s.selected_team = Some(team);
+                    s.p12_selected = p12_selected;
                     s.portal = None;
                     s.message = "已选择并记住开发者团队".into();
                 }
                 Action::Portal => {
-                    let portal = self.account()?.portal().await?;
+                    let storage = self.signing_storage()?;
+                    lock(&self.state).portal = None;
+                    let portal = self.account()?.portal(&storage).await?;
                     let mut s = lock(&self.state);
+                    s.p12_selected = portal.p12_selected;
+                    s.message = if portal.ids.is_some() {
+                        "开发者资料已刷新"
+                    } else {
+                        "证书已刷新，暂时无法读取 App ID 和额度"
+                    }
+                    .into();
                     s.portal = Some(portal);
-                    s.message = "开发者资料已刷新".into();
                 }
                 Action::ImportCertificate { password, confirm } => {
                     let password = Zeroizing::new(password);
@@ -836,12 +851,16 @@ impl Engine {
                     } else {
                         Zeroizing::new(std::fs::read(&self.ws.p12).map_err(|_| "upload P12 first")?)
                     };
-                    self.account()?
+                    let mut portal = self
+                        .account()?
                         .import_p12(&storage, &data, &password)
                         .await?;
                     let removed = plain || std::fs::remove_file(&self.ws.p12).is_ok();
                     self.invalidate();
                     let mut s = lock(&self.state);
+                    portal.keep_app_ids(s.portal.take());
+                    s.portal = Some(portal);
+                    s.p12_selected = true;
                     s.p12_import_ready = !removed;
                     s.message = if removed {
                         "已导入并启用 P12 签名身份"
@@ -852,12 +871,23 @@ impl Engine {
                 }
                 Action::RestoreSigningIdentity => {
                     let storage = self.signing_storage()?;
-                    if Account::restore_signing_identity(&storage)? {
+                    let changed = Account::restore_signing_identity(&storage)?;
+                    if changed {
                         self.invalidate();
-                        self.message("已切回原签名身份");
-                    } else {
-                        self.message("当前已使用原签名身份");
                     }
+                    let mut portal = lock(&self.state).portal.clone();
+                    if let Some(view) = &mut portal {
+                        self.account()?.update_identity(view, &storage);
+                    }
+                    let mut s = lock(&self.state);
+                    s.portal = portal;
+                    s.p12_selected = false;
+                    s.message = if changed {
+                        "已切回原签名身份"
+                    } else {
+                        "当前已使用原签名身份"
+                    }
+                    .into();
                 }
                 Action::ExportCertificate { password, confirm } => {
                     let password = Zeroizing::new(password);
@@ -1333,6 +1363,8 @@ impl Engine {
         }
         self.message("正在核对开发证书和本地签名私钥…");
         let storage = self.signing_storage()?;
+        // Signing may create a key, certificate or App ID. Load a fresh list on the next visit.
+        lock(&self.state).portal = None;
         let identity = self.account()?.signing_identity(&storage, true).await?;
         if embed_private_key && identity.machine_id.is_empty() {
             return Err(

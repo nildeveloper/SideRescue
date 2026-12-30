@@ -137,7 +137,7 @@ pub(crate) mod tests {
         time::Validity,
     };
 
-    fn fixture() -> CertificateIdentity {
+    pub(crate) fn fixture() -> CertificateIdentity {
         let key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap();
         let signer = SigningKey::<Sha256>::new(key.clone());
         let certificate = CertificateBuilder::new(
