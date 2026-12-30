@@ -43,6 +43,34 @@ function loadApp() {
   return { context, label, clock, document };
 }
 
+test('P12 import warns about plain keys and never sends a stale password', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    const requests = [];
+    let message;
+    confirmAction = async (_title, text) => { message = text; return true; };
+    act = async payload => requests.push(payload);
+    state = { p12_import_ready:true, p12_unprotected:true };
+    el('p12-password').value = 'stale';
+    renderP12(state);
+    assert.equal(el('p12-password-label').hidden, true);
+    assert.equal(el('p12-password').value, '');
+    assert.match(el('p12-status').textContent, /未加密/);
+    await el('import-p12').onclick();
+    assert.match(message, /未加密/);
+    assert.equal(requests[0].password, '');
+
+    state.p12_unprotected = false;
+    renderP12(state);
+    assert.equal(el('p12-password-label').hidden, false);
+    el('p12-password').value = 'fixture';
+    await el('import-p12').onclick();
+    assert.doesNotMatch(message, /未加密/);
+    assert.equal(requests[1].password, 'fixture');
+    assert.equal(el('p12-password').value, '');
+  })()`, context);
+});
+
 test('a lost receipt cannot turn another tab’s IPA upload into success', () => {
   const { context } = loadApp();
   vm.runInContext(`
@@ -95,7 +123,7 @@ test('selective removal sends only checked bundle IDs after confirmation and res
     confirmAction = async (_title, text) => { confirmation = text; return accept; };
     renderFeedback = () => {};
     resetExtensionChoices(state.ipa);
-    assert.equal(el('extension-mode').value,'separate');
+    assert.equal(el('extension-mode').value,'main_profile');
     assert.equal(el('extension-list').children[0].children[1].textContent,'<Widget>');
     el('extension-mode').value = 'custom';
     el('extension-mode').onchange();
@@ -126,7 +154,7 @@ test('selective removal sends only checked bundle IDs after confirmation and res
     assert.equal(requests[1].keep_extensions, undefined);
     assert.match(confirmation, /移除全部扩展/);
     resetExtensionChoices(state.ipa);
-    assert.equal(el('extension-mode').value,'separate');
+    assert.equal(el('extension-mode').value,'main_profile');
     assert.equal(selectedExtensions().length,2);
   })()`, context);
 });
@@ -227,7 +255,35 @@ test('only a supported IPA can request key sharing and each import needs consent
   })()`, context);
 });
 
-test('main profile signing is explicit and new-install only', async () => {
+test('new installs default to the main profile and updates respect the installed signing mode', () => {
+  const { context } = loadApp();
+  vm.runInContext(`
+    const ipa = {bundle_id:'com.example.app', extensions:[{bundle_id:'com.example.app.widget', name:'Widget'}]};
+    state = {ipa, selected_team:'TEAM', managed_apps:[{id:'com.example.app.TEAM'}]};
+    resetExtensionChoices(ipa);
+    assert.equal(el('extension-mode').value, 'separate');
+    state.managed_apps[0].extension_mode = 'main_profile';
+    resetExtensionChoices(ipa);
+    assert.equal(el('extension-mode').value, 'main_profile');
+    state.managed_apps[0].extension_mode = 'separate';
+    resetExtensionChoices(ipa);
+    assert.equal(el('extension-mode').value, 'separate');
+    state.managed_apps = [];
+    state.pending_installs = [{bundle_id:'com.example.app.TEAM',version:'1'}];
+    resetExtensionChoices(ipa);
+    assert.equal(el('extension-mode').value, 'separate');
+    state.selected_team = 'OTHER';
+    resetExtensionChoices(ipa);
+    assert.equal(el('extension-mode').value, 'main_profile');
+    resetExtensionChoices({...ipa,main_profile_blocker:'此工具依赖专用签名配置'});
+    assert.equal(el('extension-mode').value, 'separate');
+    assert.equal(el('main-profile-option').disabled, true);
+    resetExtensionChoices({...ipa,extensions:[]});
+    assert.equal(el('extension-mode').value, 'separate');
+  `, context);
+});
+
+test('main profile signing needs confirmation and describes conditional overwrites', async () => {
   const { context } = loadApp();
   await vm.runInContext(`(async () => {
     const bundle_id = 'com.example.app.TEAM';
@@ -235,8 +291,10 @@ test('main profile signing is explicit and new-install only', async () => {
     for (const {input} of Object.values(uploads)) el(input).files = [];
     el('expected-id').value = bundle_id;
     el('embed-private-key').checked = true;
-    el('extension-mode').value = 'main_profile';
-    el('extension-mode').onchange();
+    resetExtensionChoices(state.ipa);
+    updateButtons();
+    assert.equal(el('extension-mode').value, 'main_profile');
+    assert.match(el('extension-summary').textContent,/使用 1 个 App ID/);
     assert.equal(el('embed-private-key').checked, false);
     assert.equal(el('key-embedding-option').hidden, true);
     assert.equal(el('main-profile-hint').hidden, false);
@@ -248,14 +306,14 @@ test('main profile signing is explicit and new-install only', async () => {
     act = async payload => requests.push(payload);
     await el('sign').onclick();
     assert.equal(requests.length, 0);
-    for (const text of ['仅限新装', '使用主描述文件', '钥匙串', '拒装']) assert.ok(message.includes(text));
+    for (const text of ['覆盖安装', '使用主描述文件', '钥匙串', '拒装']) assert.ok(message.includes(text));
     accepted = true;
     await el('sign').onclick();
     assert.equal(requests[0].extension_mode, 'main_profile');
     assert.equal(requests[0].embed_private_key, false);
     await confirmInstall({bundle_id, extension_mode: 'main_profile', archive_size: 128});
-    assert.match(message, /仅限新装/);
-    assert.doesNotMatch(message, /尝试兼容的覆盖安装/);
+    assert.match(message, /覆盖安装.*扩展清单.*钥匙串.*App Group/);
+    assert.doesNotMatch(message, /仅限新装/);
     state.ipa.extensions = [];
     updateButtons();
     assert.equal(el('key-embedding-option').hidden, false);
@@ -306,6 +364,23 @@ test('a partial readback keeps refresh paused until the user confirms', async ()
   })()`, context);
 });
 
+test('installation and retries warn only about extensions that arrived unsigned', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    const signed = {bundle_id:'example.app.TEAM',archive_size:1024};
+    let note;
+    confirmAction = async (_title, message) => { note = message; return false; };
+    await confirmInstall(signed);
+    assert.doesNotMatch(note, /补签/);
+    signed.unsigned_extensions = ['example.app.widget'];
+    for (const retry of [false, true]) {
+      await confirmInstall(signed, retry);
+      assert.match(note, /example\.app\.widget.*基础权限补签/);
+      assert.match(note, /共享数据/);
+    }
+  })()`, context);
+});
+
 test('installation retry requires readback, a matching signed package, and confirmation', async () => {
   const { context } = loadApp();
   await vm.runInContext(`(async () => {
@@ -348,9 +423,14 @@ test('installation retry requires readback, a matching signed package, and confi
     assert.equal(list.children[0].children[1].children[0].textContent, '清理并重试安装');
     state.pending_installs[0].version = '1.0';
     renderPendingInstalls(state);
-    assert.equal(list.children[0].children[1].children.length, 1);
-    assert.equal(list.children[0].children[1].children[0].textContent, '仅清理暂存');
-    assert.match(list.children[0].children[0].children[1].textContent, /仅限新装/);
+    const [retryUpdate, clearUpdate] = list.children[0].children[1].children;
+    assert.equal(retryUpdate.textContent, '清理并重试安装');
+    assert.equal(clearUpdate.textContent, '仅清理暂存');
+    assert.match(list.children[0].children[0].children[1].textContent, /确认版本/);
+    accepted = false;
+    await retryUpdate.onclick();
+    assert.match(confirmations.at(-1), /覆盖安装.*原签名模式/);
+    assert.equal(requests.length, 1);
     state.pending_installs[0].version = null;
     state.signed = null;
     renderPendingInstalls(state);
@@ -371,6 +451,7 @@ test('installation retry requires readback, a matching signed package, and confi
     assert.equal(continueSigning.textContent, '继续签名');
     continueSigning.onclick();
     assert.deepEqual(navigation.slice(-2), [['apps', 'ipa-install'], 'sign']);
+    accepted = true;
     await cleanupOnly.onclick();
     assert.deepEqual(requests[1], { action: 'acknowledge_install', bundle_id: 'example.app.TEAM', confirm: true });
   })()`, context);

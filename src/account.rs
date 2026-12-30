@@ -27,7 +27,6 @@ use isideload::{
     },
 };
 use isideload::{sideload::cert_identity::CertificateIdentity, util::storage::SideloadingStorage};
-use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use rootcause::Report;
 use rsa::{
     RsaPrivateKey,
@@ -42,6 +41,8 @@ use std::{
 };
 use x509_cert::der::Encode;
 use zeroize::Zeroizing;
+
+pub(crate) mod p12;
 
 /// Built-in HTTPS V3 endpoints. SideStore entries checked against
 /// https://github.com/SideStore/anisette-servers/blob/main/servers.json (2026-12-07).
@@ -345,7 +346,7 @@ pub(crate) struct Registration {
     app: Application,
     embed_private_key: bool,
     behavior: ExtensionsBehavior,
-    plan: ProfilePlan,
+    pub plan: ProfilePlan,
 }
 
 impl Registration {
@@ -757,29 +758,10 @@ impl Account {
         data: &[u8],
         password: &str,
     ) -> Result<()> {
-        if data.is_empty() || data.len() > 1024 * 1024 || password.len() > 1024 {
-            return Err("invalid P12 size or password length".into());
-        }
-        let store = KeyStore::from_pkcs12(data, password, Pkcs12ImportPolicy::Strict)
-            .map_err(|_| "invalid P12 or incorrect password")?;
-        let chains = store
-            .entries()
-            .filter_map(|(_, e)| match e {
-                KeyStoreEntry::PrivateKeyChain(chain) => Some(chain),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if chains.len() != 1 {
-            return Err("P12 must contain exactly one private key identity".into());
-        }
-        let chain = chains[0];
-        let leaf = chain.certs().first().ok_or("P12 missing certificate")?;
-        let key = RsaPrivateKey::from_pkcs8_der(chain.key().as_der())
-            .map_err(|_| "P12 must contain an RSA private key")?;
-        key.validate().map_err(|_| "invalid RSA private key")?;
-        let fp = profiles::fingerprint(leaf.as_der());
-        let identity = self.matching_identity(key, Some(&fp)).await?;
-        save_p12_key(storage, &fp, &identity.private_key)
+        let imported = p12::parse(data, password)?;
+        let fp = &imported.fingerprint;
+        let identity = self.matching_identity(imported.key, Some(fp)).await?;
+        save_p12_key(storage, fp, &identity.private_key)
     }
 
     pub fn restore_signing_identity(storage: &Storage) -> Result<bool> {

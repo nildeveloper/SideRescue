@@ -1,7 +1,7 @@
 //! IPA signing input and packing with bounded reads from the original archive.
 use crate::{
     Result,
-    device::{App, PluginSignatures, Session},
+    device::{App, PluginAccess, PluginSignatures, Session},
     macho_entitlements, managed, profiles,
     recovery::InstallModes,
     storage::Workspace,
@@ -871,18 +871,21 @@ pub(crate) fn signing_application(root: &Path, mode: ExtensionMode) -> Result<Ap
 pub(crate) struct ProfilePlan {
     pub main_profile: bool,
     pub requests: Option<BTreeMap<String, Dictionary>>,
+    pub unsigned_extensions: Vec<String>,
 }
 
 impl ProfilePlan {
     pub fn prepare(app: &Application, expected: &str, mode: ExtensionMode) -> Result<Self> {
         let main = bundle_identifier(&app.bundle.app_info)?;
         let mut requests = BTreeMap::new();
+        let mut unsigned_extensions = Vec::new();
         // Dedicated signers (notably LiveContainer/LiveProcess) manage their own shared groups.
         if app.get_special_app().is_some() {
             return Ok(Self::default());
         }
         for ext in app.bundle.app_extensions() {
-            let suffix = bundle_identifier(&ext.app_info)?
+            let original = bundle_identifier(&ext.app_info)?;
+            let suffix = original
                 .strip_prefix(main)
                 .filter(|suffix| suffix.starts_with('.') && suffix.len() > 1)
                 .ok_or("扩展的 Bundle ID 与主 App 不匹配")?;
@@ -891,13 +894,20 @@ impl ProfilePlan {
                 return Err("签名目标的 Bundle ID 重复或过长".into());
             }
             let exe = bundle_executable(&ext.bundle_dir, &ext.app_info)?;
-            let claims = macho_entitlements::read(&exe)
-                .map_err(|err| format!("无法核对扩展 {id} 的原始权限。{err}"))?;
+            let claims = macho_entitlements::read_original(&exe)
+                .map_err(|err| format!("无法核对扩展 {original} 的原始权限。{err}"))?
+                .unwrap_or_else(|| {
+                    // No original claims to carry over. for_extension will add
+                    // only the selected profile's basic development identity.
+                    unsigned_extensions.push(original.to_owned());
+                    Dictionary::new()
+                });
             requests.insert(id, claims);
         }
         Ok(Self {
             main_profile: mode == ExtensionMode::MainProfile,
             requests: Some(requests),
+            unsigned_extensions,
         })
     }
 }
@@ -914,7 +924,7 @@ pub fn remove_extensions(root: &Path) -> Result<()> {
 
 pub struct VerifiedIpa {
     pub profiles: Vec<profiles::Profile>,
-    pub(crate) extensions: BTreeSet<String>,
+    pub(crate) extensions: BTreeMap<String, DataAccessGroups>,
     main_access_groups: DataAccessGroups,
 }
 
@@ -927,7 +937,7 @@ pub fn verify_signed(
     plan: ProfilePlan,
 ) -> Result<VerifiedIpa> {
     let mut profiles = Vec::new();
-    let mut extensions = BTreeSet::new();
+    let mut extensions = BTreeMap::new();
     let mut main_access_groups = None;
     let mut main_profile = None;
     for path in bundle_paths(root)? {
@@ -939,7 +949,7 @@ pub fn verify_signed(
         let child = path != root;
         if child
             && (id == expected
-                || !extensions.insert(id.clone())
+                || extensions.contains_key(&id)
                 || path.parent() != Some(root.join("PlugIns").as_path())
                 || path.extension().is_none_or(|ext| ext != "appex"))
         {
@@ -987,6 +997,7 @@ pub fn verify_signed(
                     return Err(format!("扩展 {id} 的实际签名权限与预期不一致").into());
                 }
             }
+            extensions.insert(id, groups);
         } else {
             if plan.main_profile {
                 if claims
@@ -1008,7 +1019,7 @@ pub fn verify_signed(
     if plan
         .requests
         .as_ref()
-        .is_some_and(|r| r.keys().ne(extensions.iter()))
+        .is_some_and(|r| r.keys().ne(extensions.keys()))
         || (plan.main_profile && extensions.is_empty())
     {
         return Err("签名后的扩展列表与签名前不一致".into());
@@ -1032,40 +1043,77 @@ pub(crate) fn installed_access(app: &App) -> Result<(&str, &DataAccessGroups)> {
     Ok((identifier, groups))
 }
 
-fn overwrite_readback<'a>(
+struct OverwriteAccess<'a> {
+    identifier: &'a str,
+    main: &'a DataAccessGroups,
+    extensions: Option<&'a PluginAccess>,
+}
+
+fn overwrite_readback<'a, 'id>(
     app: &'a App,
     team: &str,
     old: &[profiles::Profile],
-    has_child_bundles: bool,
+    targets: impl ExactSizeIterator<Item = &'id String>,
     extension_mode: ExtensionMode,
-) -> Result<(&'a str, &'a DataAccessGroups)> {
-    // Lookup reports the main application's actual permissions only.
-    if has_child_bundles {
-        return Err("设备清单无法核对已安装扩展的实际签名组权限，拒绝覆盖安装".into());
-    }
-    let access = installed_access(app)?;
+) -> Result<OverwriteAccess<'a>> {
+    let (identifier, main) = installed_access(app)?;
     if !old
         .iter()
-        .any(|p| p.team == team && managed::matches_main(app, p))
+        .any(|p| p.team == team && p.development && managed::matches_main(app, p))
     {
         return Err("无法核对已安装 App 的团队、签名标识和旧描述文件，拒绝覆盖安装".into());
     }
-    if extension_mode != ExtensionMode::Remove {
-        let root_prefix = format!("{}.", app.id);
-        if old.iter().any(|p| p.bundle_id.starts_with(&root_prefix)) {
-            return Err("existing extension would be removed; refusing overwrite".into());
+    let extensions = match &app.plugins {
+        _ if extension_mode == ExtensionMode::Remove && targets.len() == 0 => None,
+        PluginSignatures::Known {
+            shared,
+            independent,
+        } => {
+            if app.team.as_deref() != Some(team) || app.development != Some(true) {
+                return Err("无法核对已安装 App 的开发签名团队，已停止覆盖".into());
+            }
+            let groups = match extension_mode {
+                ExtensionMode::MainProfile if independent.is_empty() => shared,
+                ExtensionMode::Separate | ExtensionMode::Custom if shared.is_empty() => independent,
+                _ => {
+                    return Err(
+                        "新旧扩展的签名模式不同，请保持原来的主描述文件或各自注册方式".into(),
+                    );
+                }
+            };
+            if groups.is_empty() || groups.keys().ne(targets) {
+                return Err("新旧扩展的 Bundle ID 列表不同，无法安全覆盖。请核对保留的扩展".into());
+            }
+            if let Some((id, _)) = groups.iter().find(|(_, access)| access.is_none()) {
+                return Err(format!("设备未返回扩展 {id} 的完整签名组权限，已停止覆盖").into());
+            }
+            Some(groups)
         }
-    }
-    Ok(access)
+        PluginSignatures::Incomplete => {
+            return Err("设备返回的扩展签名信息不完整，已停止覆盖".into());
+        }
+        _ => {
+            if targets.len() != 0 || extension_mode == ExtensionMode::MainProfile {
+                return Err("设备清单无法核对已安装扩展的实际签名组权限，已停止覆盖".into());
+            }
+            let root_prefix = format!("{}.", app.id);
+            if old.iter().any(|p| p.bundle_id.starts_with(&root_prefix)) {
+                return Err("旧描述文件显示可能存在扩展，无法确认是否会移除，已停止覆盖".into());
+            }
+            None
+        }
+    };
+    Ok(OverwriteAccess {
+        identifier,
+        main,
+        extensions,
+    })
 }
 
 pub(crate) struct InstalledApp {
-    app: App,
+    pub app: App,
     profiles: Vec<profiles::Profile>,
 }
-
-pub(crate) const MAIN_PROFILE_NEW_ONLY: &str =
-    "目标 App 已安装。「使用主描述文件」仅限新装，已停止以保护现有数据。";
 
 impl InstalledApp {
     pub(crate) async fn read(
@@ -1075,44 +1123,54 @@ impl InstalledApp {
         id: &str,
         mode: ExtensionMode,
     ) -> Result<Option<Self>> {
-        if mode == ExtensionMode::MainProfile {
-            if device.is_installed(id).await? {
-                return Err(MAIN_PROFILE_NEW_ONLY.into());
-            }
+        // Keep the common fresh-install path on the lightweight ID-only lookup.
+        if mode == ExtensionMode::MainProfile && !device.is_installed(id).await? {
             return Ok(None);
         }
         let Some(app) = device.installed_target(id).await? else {
+            if mode == ExtensionMode::MainProfile {
+                return Err("目标 App 的安装状态已变化，请重新读取设备清单".into());
+            }
             return Ok(None);
         };
-        if mode != ExtensionMode::Remove {
+        if mode != ExtensionMode::Remove && !matches!(app.plugins, PluginSignatures::Known { .. }) {
             let modes = InstallModes::read(ws, &device.info.udid)?;
             Self::protect_extensions(&app, &modes, team)?;
         }
         let raw_profiles = device.raw_profiles().await?;
-        let (profiles, failed) = profiles::parse_all(&raw_profiles);
+        let (mut profiles, failed) = profiles::parse_all(&raw_profiles);
         if failed != 0 {
             return Err("设备上有无法解析的旧描述文件，无法安全覆盖安装".into());
         }
+        profiles.retain(|p| p.devices.contains(&device.info.udid));
         Ok(Some(Self { app, profiles }))
     }
 
     fn protect_extensions(app: &App, modes: &InstallModes, team: &str) -> Result<()> {
-        // Shared extensions leave no separate provisioning profile in misagent.
-        if matches!(
-            app.plugins,
-            PluginSignatures::Known { .. } | PluginSignatures::Incomplete
-        ) || modes.get(app, team).is_some_and(|m| m.has_extensions())
+        // A receipt can warn of hidden extensions but cannot prove their permissions.
+        if matches!(app.plugins, PluginSignatures::Incomplete)
+            || modes.get(app, team).is_some_and(|m| m.has_extensions())
         {
             return Err("已安装的 App 含有扩展，无法核对扩展的实际组权限，已停止覆盖安装".into());
         }
         Ok(())
     }
 
-    pub(crate) fn preflight(&self, root: &Path, team: &str, mode: ExtensionMode) -> Result<()> {
-        // The caller has already verified the staged bundle has no child app in Remove mode.
-        let has_child_bundles =
-            mode != ExtensionMode::Remove && bundle_paths(root)?.iter().any(|path| path != root);
-        overwrite_readback(&self.app, team, &self.profiles, has_child_bundles, mode)?;
+    pub(crate) fn preflight(
+        &self,
+        root: &Path,
+        team: &str,
+        mode: ExtensionMode,
+        plan: &ProfilePlan,
+    ) -> Result<()> {
+        let empty = BTreeMap::new();
+        // Dedicated signers have no ordinary extension plan.
+        if plan.requests.is_none() && mode != ExtensionMode::Remove && bundle_paths(root)?.len() > 1
+        {
+            return Err("专用签名配置无法核对已安装扩展的实际权限，已停止覆盖".into());
+        }
+        let targets = plan.requests.as_ref().unwrap_or(&empty).keys();
+        overwrite_readback(&self.app, team, &self.profiles, targets, mode)?;
         Ok(())
     }
 }
@@ -1123,13 +1181,10 @@ impl VerifiedIpa {
         installed: &InstalledApp,
         mode: ExtensionMode,
     ) -> Result<()> {
-        if mode == ExtensionMode::MainProfile {
-            return Err(MAIN_PROFILE_NEW_ONLY.into());
-        }
-        self.check_separate_overwrite(&installed.app, &installed.profiles, mode)
+        self.check_compatibility(&installed.app, &installed.profiles, mode)
     }
 
-    fn check_separate_overwrite(
+    fn check_compatibility(
         &self,
         app: &App,
         old: &[profiles::Profile],
@@ -1139,36 +1194,79 @@ impl VerifiedIpa {
             .profiles
             .iter()
             .find(|p| p.bundle_id == app.id)
-            .ok_or("signed app is missing its main profile")?;
-        let (installed_identifier, installed_groups) = overwrite_readback(
-            app,
-            &main.team,
-            old,
-            self.profiles.len() > 1,
-            extension_mode,
-        )?;
+            .ok_or("签名产物缺少目标 App 的主描述文件")?;
+        let access =
+            overwrite_readback(app, &main.team, old, self.extensions.keys(), extension_mode)?;
         let profile_identifier = main
             .entitlements
             .get("application-identifier")
             .and_then(Value::as_string);
-        if !managed::matches_main(app, main) || Some(installed_identifier) != profile_identifier {
+        if !managed::matches_main(app, main) || Some(access.identifier) != profile_identifier {
             return Err("已安装 App 的签名团队或应用标识不兼容，拒绝覆盖安装".into());
         }
-        if !installed_groups.same_effective_groups(&self.main_access_groups, installed_identifier) {
+        if !access
+            .main
+            .same_effective_groups(&self.main_access_groups, access.identifier)
+        {
             return Err(
                 "已安装 App 的钥匙串组或 App Group 与新签名不同，拒绝覆盖安装以保护原数据".into(),
             );
+        }
+        if let Some(installed) = access.extensions {
+            let (prefix, _) = access
+                .identifier
+                .split_once('.')
+                .ok_or("主 App 签名标识无效")?;
+            for (id, groups) in &self.extensions {
+                // verify_signed verified the Mach-O application-identifier against
+                // this exact profile. A shared extension uses the parent's ID.
+                let identifier = if extension_mode == ExtensionMode::MainProfile {
+                    if self.profiles.len() != 1 {
+                        return Err("签名产物没有共用主描述文件".into());
+                    }
+                    access.identifier
+                } else {
+                    let identifier = self
+                        .profiles
+                        .iter()
+                        .find(|p| p.bundle_id == *id && p.team == main.team)
+                        .and_then(|p| p.entitlements.get("application-identifier"))
+                        .and_then(Value::as_string)
+                        .filter(|value| value.split_once('.') == Some((prefix, id.as_str())))
+                        .ok_or_else(|| format!("扩展 {id} 的签名身份不同，已停止覆盖"))?;
+                    if !old.iter().any(|p| {
+                        p.development
+                            && p.team == main.team
+                            && p.bundle_id == *id
+                            && p.entitlements
+                                .get("application-identifier")
+                                .and_then(Value::as_string)
+                                == Some(identifier)
+                    }) {
+                        return Err(
+                            format!("未找到扩展 {id} 对应的旧开发描述文件，已停止覆盖").into()
+                        );
+                    }
+                    identifier
+                };
+                if !installed
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|g| g.same_effective_groups(groups, identifier))
+                {
+                    return Err(format!(
+                        "扩展 {id} 的钥匙串组或 App Group 已变化，已停止覆盖以保护原数据"
+                    )
+                    .into());
+                }
+            }
         }
         if old
             .iter()
             .filter(|p| p.bundle_id == app.id && p.team == main.team)
             .any(|p| p.entitlements != main.entitlements || p.prefixes != main.prefixes)
         {
-            return Err(format!(
-                "existing app {} permissions cannot be proven compatible; refusing overwrite",
-                app.id
-            )
-            .into());
+            return Err("新旧主描述文件的权限或签名前缀不一致，已停止覆盖".into());
         }
         Ok(())
     }
@@ -1202,11 +1300,15 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn empty_groups() -> DataAccessGroups {
+        DataAccessGroups::read(&Dictionary::new()).unwrap()
+    }
+
     pub(crate) fn verified_fixture() -> VerifiedIpa {
         VerifiedIpa {
             profiles: Vec::new(),
-            extensions: BTreeSet::new(),
-            main_access_groups: DataAccessGroups::read(&Dictionary::new()).unwrap(),
+            extensions: BTreeMap::new(),
+            main_access_groups: empty_groups(),
         }
     }
 
@@ -1238,6 +1340,14 @@ pub(crate) mod tests {
             access_groups: Some(DataAccessGroups::read(claims).unwrap()),
             plugins: Default::default(),
         }
+    }
+
+    fn plugin_claims(app: &App, child: &str, claims: &Dictionary) -> PluginSignatures {
+        let entry = Dictionary::from_iter([
+            ("CFBundleIdentifier", Value::String(child.into())),
+            ("Entitlements", Value::Dictionary(claims.clone())),
+        ]);
+        app.read_plugins(&Value::Array(vec![Value::Dictionary(entry)]))
     }
 
     pub(crate) fn write_ipa(path: &Path, payload_bytes: u64) {
@@ -1797,17 +1907,14 @@ pub(crate) mod tests {
         let mut app = installed_app(&main, &main.entitlements);
         let empty = InstallModes::default();
         assert!(InstalledApp::protect_extensions(&app, &empty, &main.team).is_ok());
-        app.plugins = PluginSignatures::Known {
-            shared: 1,
-            independent: BTreeSet::new(),
-        };
-        assert!(InstalledApp::protect_extensions(&app, &empty, &main.team).is_err());
         app.plugins = PluginSignatures::Incomplete;
         assert!(InstalledApp::protect_extensions(&app, &empty, &main.team).is_err());
         app.plugins = PluginSignatures::Unavailable;
         let mut signed = verified_fixture();
         signed.profiles.push(main.clone());
-        signed.extensions.insert(format!("{}.widget", app.id));
+        signed
+            .extensions
+            .insert(format!("{}.widget", app.id), empty_groups());
         InstallModes::record(
             &ws,
             "UDID",
@@ -1831,23 +1938,23 @@ pub(crate) mod tests {
         let mut app = installed_app(&main, &main.entitlements);
         let signed = VerifiedIpa {
             profiles: vec![main.clone()],
-            extensions: BTreeSet::new(),
+            extensions: BTreeMap::new(),
             main_access_groups: DataAccessGroups::read(&main.entitlements).unwrap(),
         };
         assert!(
             signed
-                .check_separate_overwrite(&app, &old, ExtensionMode::Separate)
+                .check_compatibility(&app, &old, ExtensionMode::Separate)
                 .is_err()
         );
         assert!(
             signed
-                .check_separate_overwrite(&app, &old, ExtensionMode::Remove)
+                .check_compatibility(&app, &old, ExtensionMode::Remove)
                 .is_ok()
         );
         app.team = Some("OTHER".into());
         assert!(
             signed
-                .check_separate_overwrite(&app, &old, ExtensionMode::Remove)
+                .check_compatibility(&app, &old, ExtensionMode::Remove)
                 .is_err()
         );
     }
@@ -1911,6 +2018,109 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unsigned_extension_gets_only_basic_claims_and_requires_a_signed_output() {
+        use apple_codesign_quick::{BundleSigningSettings, sign_bundle};
+
+        let main = "com.example.app.TEAM";
+        let child = "com.example.app.TEAM.widget";
+        let profile_for = |id: &str| {
+            let mut profile = sample();
+            profile.insert(
+                "ExpirationDate".into(),
+                Value::Date((SystemTime::now() + Duration::from_secs(3600)).into()),
+            );
+            let claims = profile
+                .get_mut("Entitlements")
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap();
+            claims.insert("application-identifier".into(), format!("TEAM.{id}").into());
+            claims.insert("com.apple.developer.team-identifier".into(), "TEAM".into());
+            claims.extend(group_claims(&["TEAM.*"], &["group.example.TEAM"]));
+            claims.insert("parent-only".into(), true.into());
+            (claims.clone(), synthetic_cms(&profile))
+        };
+        let (parent, raw) = profile_for(main);
+        let cert = profiles::fingerprint(&[1, 2, 3]);
+        for mode in [
+            ExtensionMode::Separate,
+            ExtensionMode::Custom,
+            ExtensionMode::MainProfile,
+        ] {
+            let temp = Scratch::new(&std::env::temp_dir()).unwrap();
+            let bundle = temp.0.join("Example.app");
+            write_extension_fixture(&bundle);
+            let exe = bundle.join("PlugIns/Widget.appex/Binary");
+            fs::write(&exe, macho_entitlements::unsigned_fixture()).unwrap();
+            let mut app = signing_application(&bundle, mode).unwrap();
+            let plan = ProfilePlan::prepare(&app, main, mode).unwrap();
+            assert_eq!(plan.unsigned_extensions, ["com.example.app.widget"]);
+            let request = &plan.requests.as_ref().unwrap()[child];
+            assert!(request.is_empty());
+            let (allowed, child_raw) = if plan.main_profile {
+                (parent.clone(), raw.clone())
+            } else {
+                profile_for(child)
+            };
+            let basic = entitlements::for_extension(&allowed, request).unwrap();
+            assert_eq!(basic.len(), 3);
+            for key in [
+                "application-identifier",
+                "com.apple.developer.team-identifier",
+                "get-task-allow",
+            ] {
+                assert_eq!(basic[key], allowed[key]);
+            }
+            app.update_bundle_id("com.example.app", main).unwrap();
+            app.bundle.write_info().unwrap();
+            app.bundle.app_extensions()[0].write_info().unwrap();
+            let mut settings = BundleSigningSettings::new(
+                "TEAM",
+                entitlements::for_signing(&parent, None).unwrap(),
+                None,
+            );
+            settings.embedded_mobileprovision = Some(&raw);
+            settings
+                .embedded_mobileprovisions_by_bundle_id
+                .insert(child.into(), &child_raw);
+            settings
+                .entitlements_by_bundle_id
+                .insert(child.into(), basic.clone());
+            sign_bundle(&bundle, &settings).unwrap();
+            assert_eq!(macho_entitlements::read(&exe).unwrap(), basic);
+            let signed = verify_signed(&bundle, "TEAM", "UDID", main, &cert, plan.clone()).unwrap();
+            let mut app = installed_app(
+                &signed.profiles[0],
+                &entitlements::for_signing(&parent, None).unwrap(),
+            );
+            app.plugins = plugin_claims(&app, child, &basic);
+            let mut installed = InstalledApp {
+                app,
+                profiles: signed.profiles.clone(),
+            };
+            installed.preflight(&bundle, "TEAM", mode, &plan).unwrap();
+            signed.check_overwrite(&installed, mode).unwrap();
+            let switched = if mode == ExtensionMode::MainProfile {
+                ExtensionMode::Separate
+            } else {
+                ExtensionMode::MainProfile
+            };
+            assert!(
+                installed
+                    .preflight(&bundle, "TEAM", switched, &plan)
+                    .is_err()
+            );
+            assert!(signed.check_overwrite(&installed, switched).is_err());
+            if !plan.main_profile {
+                installed.profiles.retain(|p| p.bundle_id == main);
+                assert!(signed.check_overwrite(&installed, mode).is_err());
+            }
+            fs::write(&exe, macho_entitlements::unsigned_fixture()).unwrap();
+            assert!(verify_signed(&bundle, "TEAM", "UDID", main, &cert, plan).is_err());
+        }
+    }
+
+    #[test]
     fn main_profile_preserves_extension_ids_with_one_profile_and_per_target_claims() {
         use apple_codesign_quick::{BundleSigningSettings, sign_bundle};
 
@@ -1922,6 +2132,7 @@ pub(crate) mod tests {
         let child = "com.example.app.TEAM.widget";
         let mut app = signing_application(&bundle, ExtensionMode::MainProfile).unwrap();
         let plan = ProfilePlan::prepare(&app, main, ExtensionMode::MainProfile).unwrap();
+        assert!(plan.unsigned_extensions.is_empty());
         let request = &plan.requests.as_ref().unwrap()[child];
         app.update_bundle_id("com.example.app", main).unwrap();
         app.bundle.write_info().unwrap();
@@ -1967,11 +2178,11 @@ pub(crate) mod tests {
         let verify = |mode| verify_signed(&bundle, "TEAM", "UDID", main, &cert, mode);
         let signed = verify(plan()).unwrap();
         assert_eq!(signed.profiles.len(), 1);
-        assert!(signed.extensions.contains(child));
+        assert!(signed.extensions.contains_key(child));
         assert!(verify(ProfilePlan::default()).is_err());
         assert!(verify_signed(&bundle, "TEAM", "OTHER", main, &cert, plan()).is_err());
         assert!(verify_signed(&bundle, "TEAM", "UDID", main, "other", plan()).is_err());
-        let installed = InstalledApp {
+        let mut installed = InstalledApp {
             app: installed_app(&signed.profiles[0], &claims),
             profiles: signed.profiles.clone(),
         };
@@ -1980,6 +2191,36 @@ pub(crate) mod tests {
                 .check_overwrite(&installed, ExtensionMode::MainProfile)
                 .is_err()
         );
+        let mode = ExtensionMode::MainProfile;
+        installed.app.plugins = plugin_claims(&installed.app, child, &child_claims);
+        installed.preflight(&bundle, "TEAM", mode, &plan()).unwrap();
+        signed.check_overwrite(&installed, mode).unwrap();
+        // Neither a cached profile nor its wildcard authorization may mask a
+        // change in the extension's actual default keychain or App Groups.
+        for different in [
+            group_claims(&["TEAM.com.example.shared", "TEAM.extra"], &[]),
+            group_claims(&["TEAM.*"], &[]),
+            group_claims(
+                &["TEAM.com.example.shared"],
+                &["group.com.example.app.TEAM"],
+            ),
+            group_claims(&[], &[]),
+        ] {
+            let mut changed = child_claims.clone();
+            changed.extend(different);
+            installed.app.plugins = plugin_claims(&installed.app, child, &changed);
+            let err = signed.check_overwrite(&installed, mode).unwrap_err();
+            assert!(err.to_string().contains("钥匙串"), "{err}");
+        }
+        let mut summary = child_claims.clone();
+        summary.remove("get-task-allow");
+        installed.app.plugins = plugin_claims(&installed.app, child, &summary);
+        assert!(installed.preflight(&bundle, "TEAM", mode, &plan()).is_err());
+        assert!(signed.check_overwrite(&installed, mode).is_err());
+        installed.app.plugins =
+            plugin_claims(&installed.app, &format!("{main}.new"), &child_claims);
+        assert!(installed.preflight(&bundle, "TEAM", mode, &plan()).is_err());
+        assert!(signed.check_overwrite(&installed, mode).is_err());
 
         let embedded = extension.join("embedded.mobileprovision");
         profile.insert("UUID".into(), "different".into());
@@ -2063,12 +2304,12 @@ pub(crate) mod tests {
         let mut app = installed_app(&profile, &candidate_groups);
         let signed = VerifiedIpa {
             profiles: vec![profile.clone()],
-            extensions: BTreeSet::new(),
+            extensions: BTreeMap::new(),
             main_access_groups: DataAccessGroups::read(&candidate_groups).unwrap(),
         };
         let accepts = |app| {
             signed
-                .check_separate_overwrite(
+                .check_compatibility(
                     &app,
                     std::slice::from_ref(&profile),
                     ExtensionMode::Separate,
@@ -2101,7 +2342,7 @@ pub(crate) mod tests {
         profile.entitlements.extend(group_claims(&["TEAM.*"], &[]));
         let signed = VerifiedIpa {
             profiles: vec![profile.clone()],
-            extensions: BTreeSet::new(),
+            extensions: BTreeMap::new(),
             main_access_groups: DataAccessGroups::read(&group_claims(
                 &["TEAM.com.example.app"],
                 &[],
@@ -2111,7 +2352,7 @@ pub(crate) mod tests {
         let app = installed_app(&profile, &Dictionary::new());
         assert!(
             signed
-                .check_separate_overwrite(
+                .check_compatibility(
                     &app,
                     std::slice::from_ref(&profile),
                     ExtensionMode::Separate
@@ -2132,7 +2373,12 @@ pub(crate) mod tests {
             profiles: vec![profile.clone()],
         };
         let reason = installed
-            .preflight(&bundle, &profile.team, ExtensionMode::Separate)
+            .preflight(
+                &bundle,
+                &profile.team,
+                ExtensionMode::Separate,
+                &ProfilePlan::default(),
+            )
             .unwrap_err()
             .to_string();
         assert!(reason.contains("无法核对已安装扩展"), "{reason}");

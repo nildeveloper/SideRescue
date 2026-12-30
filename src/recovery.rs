@@ -235,7 +235,7 @@ impl InstallModes {
                 identifier: identifier.into(),
                 version: app.version.clone(),
                 mode,
-                extensions: verified.extensions.clone(),
+                extensions: verified.extensions.keys().cloned().collect(),
             },
         );
         ws.account_storage("install-modes")?

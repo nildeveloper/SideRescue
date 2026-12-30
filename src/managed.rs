@@ -113,11 +113,11 @@ fn apps(apps: &[App], profiles: &[Profile], udid: &str, modes: &InstallModes) ->
                 shared,
                 independent,
             } => {
-                let mode = match (*shared, independent.is_empty()) {
+                let mode = match (shared.len(), independent.is_empty()) {
                     (_, true) => Some(ExtensionMode::MainProfile),
                     (0, _)
                         if saved.is_some_and(|s| {
-                            s.mode == ExtensionMode::Custom && s.registered().eq(independent.iter())
+                            s.mode == ExtensionMode::Custom && s.registered().eq(independent.keys())
                         }) =>
                     {
                         Some(ExtensionMode::Custom)
@@ -126,8 +126,8 @@ fn apps(apps: &[App], profiles: &[Profile], udid: &str, modes: &InstallModes) ->
                     _ => None, // Mixed signing identities cannot be described by a single installation mode.
                 };
                 (
-                    Some(independent.iter().collect::<BTreeSet<_>>()),
-                    Some(*shared),
+                    Some(independent.keys().collect::<BTreeSet<_>>()),
+                    Some(shared.len()),
                     mode,
                 )
             }
@@ -368,9 +368,9 @@ mod tests {
             let own_profile = matches!(mode, ExtensionMode::Separate | ExtensionMode::Custom);
             signed.profiles = profiles[..if own_profile { 2 } else { 1 }].to_vec();
             signed.extensions = if mode == ExtensionMode::Remove {
-                BTreeSet::new()
+                BTreeMap::new()
             } else {
-                BTreeSet::from(["test.app.widget".into()])
+                BTreeMap::from([("test.app.widget".into(), crate::ipa::tests::empty_groups())])
             };
             InstallModes::record(&ws, "device", &installed, &ids[0], mode, &signed).unwrap();
             let reopened = Workspace::open(root.0.clone()).unwrap();
@@ -443,7 +443,9 @@ mod tests {
         ];
         let mut signed = crate::ipa::tests::verified_fixture();
         signed.profiles = vec![profiles[1].clone(), profiles[2].clone()];
-        signed.extensions.insert("test.app.widget".into());
+        signed
+            .extensions
+            .insert("test.app.widget".into(), crate::ipa::tests::empty_groups());
         InstallModes::record(
             &ws,
             "device",
@@ -458,8 +460,11 @@ mod tests {
         };
 
         installed.plugins = PluginSignatures::Known {
-            shared: 2,
-            independent: BTreeSet::new(),
+            shared: BTreeMap::from([
+                ("test.app.widget".into(), None),
+                ("test.app.share".into(), None),
+            ]),
+            independent: BTreeMap::new(),
         };
         let shared = project(&installed, &profiles);
         assert_eq!(shared[0].shared_extensions, Some(2));
@@ -474,8 +479,8 @@ mod tests {
             1
         );
         installed.plugins = PluginSignatures::Known {
-            shared: 1,
-            independent: BTreeSet::from(["test.app.share".into()]),
+            shared: BTreeMap::from([("test.app.widget".into(), None)]),
+            independent: BTreeMap::from([("test.app.share".into(), None)]),
         };
         let mixed = project(&installed, &profiles);
         assert_eq!(mixed[0].extension_mode, None);

@@ -1,7 +1,7 @@
 //! A single worker owns all account/device mutations. HTTP threads never access credentials.
 use crate::{
     Result,
-    account::{Account, PortalView, Registration, Team, TwoFactorView},
+    account::{Account, PortalView, Registration, Team, TwoFactorView, p12},
     device::{self, App, DeviceInfo, Session},
     ipa::{self, ExtensionMode, InstalledApp, IpaInfo},
     managed::{self, ManagedApp},
@@ -44,6 +44,8 @@ pub struct SignedView {
     pub profiles: Vec<Profile>,
     pub extension_mode: ExtensionMode,
     pub archive_size: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsigned_extensions: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -105,6 +107,7 @@ pub struct View {
     pub pending_refresh: Option<RefreshReadback>,
     pub pending_installs: Vec<InstallReadback>,
     pub p12_import_ready: bool,
+    pub p12_unprotected: bool,
     pub p12_export_id: Option<String>,
     pub signed: Option<SignedView>,
 }
@@ -298,6 +301,13 @@ impl EngineHandle {
             eprintln!("[WARN] 无法清理旧 IPA 缓存：{error}");
         }
         let mut engine = Engine::new(ws)?;
+        // Only the web server handles staged uploads. CLI refresh must leave them alone.
+        let staged = engine.ws.p12.clone();
+        if staged.is_file()
+            && let Err(e) = engine.stage_p12(&staged)
+        {
+            eprintln!("[WARN] 无法恢复暂存的 P12：{e}");
+        }
         let view = engine.state.clone();
         let otp = engine.otp.clone();
         let export = engine.export.clone();
@@ -589,9 +599,11 @@ struct Engine {
     otp: Otp,
     export: ExportSlot,
     account: Option<Account>,
+    plain_p12: Option<Zeroizing<Vec<u8>>>,
     ipa: Option<ImportedIpa>,
     signed: Option<Signed>,
 }
+
 impl Engine {
     fn new(ws: Workspace) -> Result<Self> {
         // The Web server and CLI hold the instance socket before opening the engine.
@@ -603,7 +615,6 @@ impl Engine {
             instance_id: storage::random_id()?,
             paired: ws.pairing.is_file(),
             session,
-            p12_import_ready: ws.p12.is_file(),
             message: match session {
                 session_cache::CacheState::Invalid => "本地会话不可用，请重新登录 Apple ID",
                 _ => "就绪",
@@ -617,9 +628,42 @@ impl Engine {
             otp: Arc::new(Mutex::new(None)),
             export: Arc::new(Mutex::new(None)),
             account: None,
+            plain_p12: None,
             ipa: None,
             signed: None,
         })
+    }
+
+    fn stage_p12(&mut self, path: &std::path::Path) -> Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            return Err("P12 暂存文件无效".into());
+        }
+        let data = Zeroizing::new(std::fs::read(path)?);
+        let plain = p12::has_unprotected_key(&data);
+        if plain {
+            // Retire any previous upload, including plaintext staged by older versions.
+            if let Err(e) = std::fs::remove_file(&self.ws.p12)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+        } else if path != self.ws.p12 {
+            std::fs::rename(path, &self.ws.p12)?;
+        }
+        self.plain_p12 = plain.then_some(data);
+        let mut s = lock(&self.state);
+        s.p12_import_ready = true;
+        s.p12_unprotected = plain;
+        Ok(())
+    }
+
+    fn take_plain_p12(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+        let data = self.plain_p12.take()?;
+        let mut s = lock(&self.state);
+        s.p12_import_ready = false;
+        s.p12_unprotected = false;
+        Some(data)
     }
 
     fn complete(&mut self, result: Result<()>) {
@@ -717,10 +761,12 @@ impl Engine {
                 s.message = "配对文件校验通过并已保存。请连接 LocalDevVPN 后验证设备。".into();
             }
             Command::P12(_scratch, path) => {
-                std::fs::rename(path, &self.ws.p12)?;
-                let mut s = lock(&self.state);
-                s.p12_import_ready = true;
-                s.message = "P12 已暂存；选择团队并输入密码后确认导入".into();
+                self.stage_p12(&path)?;
+                self.message(if self.plain_p12.is_some() {
+                    "P12 已临时保存在内存中。私钥未加密，无需密码，请勿分享原文件。"
+                } else {
+                    "P12 已暂存，请选择团队并确认导入"
+                });
             }
             Command::Ipa(scratch, path) => {
                 self.message("正在检查 IPA 结构及应用信息…");
@@ -747,6 +793,7 @@ impl Engine {
                     let session = session_cache::status(&self.ws);
                     self.account = None;
                     self.invalidate();
+                    self.take_plain_p12();
                     let mut s = lock(&self.state);
                     s.logged_in = false;
                     s.session = session;
@@ -783,13 +830,16 @@ impl Engine {
                         return Err("certificate import needs confirmation".into());
                     }
                     let storage = self.signing_storage()?;
-                    let data = Zeroizing::new(
-                        std::fs::read(&self.ws.p12).map_err(|_| "upload P12 first")?,
-                    );
+                    let plain = self.plain_p12.is_some();
+                    let data = if let Some(data) = self.take_plain_p12() {
+                        data
+                    } else {
+                        Zeroizing::new(std::fs::read(&self.ws.p12).map_err(|_| "upload P12 first")?)
+                    };
                     self.account()?
                         .import_p12(&storage, &data, &password)
                         .await?;
-                    let removed = std::fs::remove_file(&self.ws.p12).is_ok();
+                    let removed = plain || std::fs::remove_file(&self.ws.p12).is_ok();
                     self.invalidate();
                     let mut s = lock(&self.state);
                     s.p12_import_ready = !removed;
@@ -1275,12 +1325,12 @@ impl Engine {
         if extension_mode == ExtensionMode::Remove && ipa::bundle_paths(&staged)?.len() != 1 {
             return Err("IPA 含有其他独立签名的子 App，无法只签主 App".into());
         }
-        if let Some(installed) = &installed {
-            installed.preflight(&staged, &team, extension_mode)?;
-        }
         self.message("正在解析 App 和扩展权限…");
         let registration =
             Registration::prepare(&staged, &expected_id, extension_mode, embed_private_key)?;
+        if let Some(installed) = &installed {
+            installed.preflight(&staged, &team, extension_mode, &registration.plan)?;
+        }
         self.message("正在核对开发证书和本地签名私钥…");
         let storage = self.signing_storage()?;
         let identity = self.account()?.signing_identity(&storage, true).await?;
@@ -1301,7 +1351,7 @@ impl Engine {
             })
             .map_err(|error| format!("读取 IPA 资源失败。{error}"))?;
         let view = self.state.clone();
-        let (path, certificate_fingerprint, plan) = self
+        let (path, certificate_fingerprint, mut plan) = self
             .account()?
             .sign(
                 registration,
@@ -1312,6 +1362,7 @@ impl Engine {
             )
             .await?;
         self.message("正在核对签名后的描述文件和权限…");
+        let unsigned_extensions = std::mem::take(&mut plan.unsigned_extensions);
         let signed = ipa::verify_signed(
             &path,
             &team,
@@ -1337,6 +1388,7 @@ impl Engine {
             profiles: signed.profiles.clone(),
             extension_mode,
             archive_size: package.size,
+            unsigned_extensions,
         };
         self.signed = Some(Signed {
             view: view.clone(),
@@ -1409,11 +1461,10 @@ impl Engine {
             signed.view.extension_mode,
         )
         .await?;
-        let new_install = installed.is_none();
-        if let Some(installed) = installed {
+        if let Some(installed) = &installed {
             signed
                 .verified
-                .check_overwrite(&installed, signed.view.extension_mode)?;
+                .check_overwrite(installed, signed.view.extension_mode)?;
         }
         let nonce = storage::random_id()?;
         if let Some(previous_nonce) = previous_staging {
@@ -1428,7 +1479,7 @@ impl Engine {
             .install_ipa(
                 &signed.package,
                 &signed.view.bundle_id,
-                new_install,
+                installed.as_ref().map(|i| &i.app),
                 &nonce,
                 || {
                     requested = true;
@@ -1544,6 +1595,42 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plaintext_p12_is_transient_even_after_failed_import_or_logout() {
+        let root = Scratch::new(&std::env::temp_dir()).unwrap();
+        let mut engine = Engine::new(Workspace::open(root.0.clone()).unwrap()).unwrap();
+        let plain = p12::tests::unprotected_invalid_key();
+        std::fs::write(&engine.ws.p12, &plain).unwrap();
+        let legacy = engine.ws.p12.clone();
+        engine.stage_p12(&legacy).unwrap();
+        assert!(!legacy.exists());
+        assert!(lock(&engine.state).p12_unprotected);
+        engine.account = Some(crate::account::tests::fixture_account(&engine.ws).await);
+        for action in [
+            Action::ImportCertificate {
+                password: String::new(),
+                confirm: true,
+            },
+            Action::Logout,
+        ] {
+            let scratch = Scratch::new(&root.0).unwrap();
+            let path = scratch.0.join("upload");
+            std::fs::write(&path, &plain).unwrap();
+            std::fs::write(&legacy, b"previous upload").unwrap();
+            engine
+                .run(Command::P12(scratch, path.clone()))
+                .await
+                .unwrap();
+            assert!(!path.exists() && !legacy.exists());
+            assert!(lock(&engine.state).p12_import_ready);
+            let logout = matches!(action, Action::Logout);
+            assert_eq!(engine.run(Command::Action(action)).await.is_ok(), logout);
+            assert!(engine.plain_p12.is_none());
+            let state = lock(&engine.state);
+            assert!(!state.p12_unprotected && !state.p12_import_ready);
+        }
+    }
 
     #[tokio::test]
     async fn failed_sign_releases_the_current_import_and_replaced_imports() {
@@ -1827,6 +1914,7 @@ mod tests {
             profiles: vec![],
             extension_mode: ExtensionMode::Separate,
             archive_size: bytes.len() as u64,
+            unsigned_extensions: Vec::new(),
         };
         let mut engine = Engine::new(Workspace::open(root.0.clone()).unwrap()).unwrap();
         engine.signed = Some(Signed {

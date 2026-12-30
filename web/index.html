@@ -41,13 +41,13 @@
 <label>预期签名 Bundle ID<input id="expected-id" type="text" placeholder="原始 Bundle ID.TeamID" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
 <div id="extension-options" hidden>
 <label>扩展处理<select id="extension-mode">
+<option id="main-profile-option" value="main_profile">使用主描述文件（1 个 App ID）</option>
 <option value="separate">保留扩展，各自注册 App ID</option>
-<option id="main-profile-option" value="main_profile">使用主描述文件（1 个 App ID，仅新装）</option>
 <option value="custom">选择保留的扩展，各自注册 App ID</option>
 <option value="remove">移除全部扩展，仅签主 App</option>
 </select></label>
 <p id="main-profile-blocker" class="hint" hidden></p>
-<p id="main-profile-hint" class="hint tip warn" hidden>保留扩展，使用主 App 的签名身份，可能共享钥匙串。iOS 可能拒装，扩展也可能无法工作。不会自动改为各自注册。</p>
+<p id="main-profile-hint" class="hint tip warn" hidden>扩展使用主 App 的签名身份，可能共享钥匙串。覆盖安装需核对原签名模式、扩展清单和数据访问权限。iOS 可能拒装或限制扩展功能。</p>
 <div id="extension-choices" hidden>
 <p class="hint">勾选要保留的扩展。未选中的扩展和相关功能会从安装包移除。</p>
 <div id="extension-list" role="group" aria-label="要保留的扩展"></div>
@@ -58,7 +58,7 @@
 <label id="key-embedding-option" class="check-row" hidden><input id="embed-private-key" type="checkbox" disabled><span>将签名私钥写入目标 App（可选）<small>目标 App 会收到加密的 P12，可用你的证书签名其他 App。仅在确有需要且信任 IPA 来源时勾选。普通安装和续签无需开启。</small></span></label>
 <button class="primary action" id="sign">签名 IPA</button>
 </section>
-<section id="signed" class="panel confirmation" hidden><h3>已签名 · 等待安装</h3><div id="signed-info"></div><p id="install-hint" class="hint tip warn" hidden></p><button class="primary action" id="install">确认安装到设备</button><button class="secondary action" id="discard">丢弃签名产物</button></section>
+<section id="signed" class="panel confirmation" hidden><h3>已签名 · 等待安装</h3><div id="signed-info"></div><p id="extension-warning" class="hint tip warn" hidden></p><p id="install-hint" class="hint tip warn" hidden></p><button class="primary action" id="install">确认安装到设备</button><button class="secondary action" id="discard">丢弃签名产物</button></section>
 </section>
 <section id="certs-panel" class="tab-panel" hidden>
 <div class="section-heading"><h2>开发证书</h2><button id="portal" class="plain action">刷新</button></div>
@@ -71,7 +71,7 @@
 <label>选择 P12<input type="file" id="p12-file" accept=".p12,.pfx"></label>
 <p id="p12-file-status" class="file-status" role="status" aria-live="polite">选择 .p12 / .pfx 文件（最大 1 MiB）。</p>
 <button id="upload-p12" class="secondary action">暂存 P12</button>
-<label>导入密码<input id="p12-password" type="password" autocomplete="off"></label>
+<label id="p12-password-label">导入密码<input id="p12-password" type="password" autocomplete="off"></label>
 <button id="import-p12" class="primary action">导入并启用</button>
 <button id="restore-signing-identity" class="plain action">切回原签名身份</button>
 <label>导出密码（至少 8 字符）<input id="export-password" type="password" autocomplete="new-password"></label>

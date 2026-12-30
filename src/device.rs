@@ -14,7 +14,7 @@ use rustls::{
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -333,7 +333,7 @@ pub struct DeviceInfo {
     #[serde(skip_serializing)]
     pub udid: String,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct App {
     pub id: String,
     pub name: String,
@@ -347,8 +347,10 @@ pub struct App {
     pub plugins: PluginSignatures,
 }
 
-// A plug-in's signed application-identifier identifies its provisioning scope.
-// It cannot identify the UUID of the profile iOS currently uses.
+// The signed identifier is enough for renewal. Overwrites additionally require
+// readable development entitlements for each extension, never just its profile.
+pub(crate) type PluginAccess = BTreeMap<String, Option<DataAccessGroups>>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PluginSignatures {
     #[default]
@@ -356,9 +358,61 @@ pub enum PluginSignatures {
     Empty,
     Incomplete,
     Known {
-        shared: usize,
-        independent: BTreeSet<String>,
+        shared: PluginAccess,
+        independent: PluginAccess,
     },
+}
+
+impl PluginSignatures {
+    fn needs_browse(&self, for_overwrite: bool) -> bool {
+        match self {
+            Self::Known {
+                shared,
+                independent,
+            } => {
+                for_overwrite
+                    && shared
+                        .values()
+                        .chain(independent.values())
+                        .any(Option::is_none)
+            }
+            _ => true,
+        }
+    }
+
+    fn supplement(&mut self, other: Self, for_overwrite: bool) {
+        // A second inventory may contain more detail. Never replace a known
+        // signing scope or previously observed permissions with conflicting data.
+        let agrees = |before: &PluginAccess, after: &PluginAccess| {
+            before.len() == after.len()
+                && before.iter().all(|(id, old)| {
+                    after
+                        .get(id)
+                        .is_some_and(|new| new.is_some() && (old.is_none() || old == new))
+                })
+        };
+        let use_other = match (&*self, &other) {
+            // A malformed list may include additional extensions that the
+            // other query omitted. Renewal can still use a complete identity list.
+            (Self::Incomplete, _) if for_overwrite => false,
+            (Self::Empty, Self::Incomplete) if for_overwrite => true,
+            (
+                Self::Known {
+                    shared,
+                    independent,
+                },
+                Self::Known {
+                    shared: s,
+                    independent: i,
+                },
+            ) => agrees(shared, s) && agrees(independent, i),
+            (Self::Unavailable, _) | (_, Self::Known { .. }) => true,
+            _ => false,
+        };
+        if use_other {
+            *self = other;
+        }
+    }
 }
 
 const PLUGIN_KEYS: [&str; 2] = ["PluginKitPlugins", "PlugInKitPlugins"];
@@ -368,7 +422,7 @@ fn plugin_records(app: &Dictionary) -> Option<&Value> {
 }
 
 impl App {
-    fn read_plugins(&self, records: &Value) -> PluginSignatures {
+    pub(crate) fn read_plugins(&self, records: &Value) -> PluginSignatures {
         self.parse_plugins(records)
             .unwrap_or(PluginSignatures::Incomplete)
     }
@@ -388,8 +442,8 @@ impl App {
         if id != self.id || prefix.is_empty() || prefix.contains('*') {
             return None;
         }
-        let mut seen = BTreeSet::new();
-        let mut independent = BTreeSet::new();
+        let mut shared = PluginAccess::new();
+        let mut independent = PluginAccess::new();
         // A partially decoded list must not silently omit other targets.
         for (key, value) in entries {
             let plugin = value.as_dictionary()?;
@@ -414,7 +468,8 @@ impl App {
                 .strip_prefix(id)
                 .is_some_and(|s| s.starts_with('.') && s.len() > 1)
                 || child.contains('*')
-                || !seen.insert(child)
+                || shared.contains_key(child)
+                || independent.contains_key(child)
                 || teams
                     .into_iter()
                     .flatten()
@@ -422,15 +477,26 @@ impl App {
             {
                 return None;
             }
-            if signed != parent {
-                if signed.split_once('.') != Some((prefix, child)) {
-                    return None;
-                }
-                independent.insert(child.to_owned());
-            }
+            let targets = if signed == parent {
+                &mut shared
+            } else if signed.split_once('.') == Some((prefix, child)) {
+                &mut independent
+            } else {
+                return None;
+            };
+            // Some iOS versions only return the application-identifier. Do
+            // not mistake that summary for a signature with no access groups.
+            let groups = if teams.iter().any(Option::is_some)
+                && claims.get("get-task-allow").and_then(Value::as_boolean) == Some(true)
+            {
+                DataAccessGroups::read(claims).ok()
+            } else {
+                None
+            };
+            targets.insert(child.to_owned(), groups);
         }
         Some(PluginSignatures::Known {
-            shared: seen.len() - independent.len(),
+            shared,
             independent,
         })
     }
@@ -724,9 +790,9 @@ impl Session {
         Ok(result)
     }
     // Try Browse as an optional second source. Never add or remove apps from Lookup.
-    async fn browse_plugins(&mut self, apps: &mut [App]) -> Result<()> {
+    async fn browse_plugins(&mut self, apps: &mut [App], for_overwrite: bool) -> Result<()> {
         let mut socket = self.service("com.apple.mobile.installation_proxy").await?;
-        let entries = self
+        let mut entries = self
             .hb
             .guard(bounded(
                 "Browse extensions",
@@ -734,26 +800,23 @@ impl Session {
             ))
             .await?;
         for app in apps {
-            if let Some(plugins) = entries.get(&app.id)
+            if let Some(plugins) = entries.remove(&app.id)
                 && app.development != Some(false)
-                && !matches!(app.plugins, PluginSignatures::Known { .. })
-                && (matches!(plugins, PluginSignatures::Known { .. })
-                    || app.plugins == PluginSignatures::Unavailable)
             {
-                app.plugins = plugins.clone();
+                app.plugins.supplement(plugins, for_overwrite);
             }
         }
         Ok(())
     }
 
-    async fn supplement_plugins(&mut self, apps: &mut [App]) {
+    async fn supplement_plugins(&mut self, apps: &mut [App], for_overwrite: bool) {
         if apps.iter().any(|a| {
             a.development == Some(true)
                 && a.application_identifier.is_some()
-                && !matches!(a.plugins, PluginSignatures::Known { .. })
+                && a.plugins.needs_browse(for_overwrite)
         }) {
             // Query once per inventory, never once per application.
-            let _ = self.browse_plugins(apps).await;
+            let _ = self.browse_plugins(apps, for_overwrite).await;
         }
     }
 
@@ -763,13 +826,13 @@ impl Session {
         if apps.iter().any(|app| app.id != id) {
             return Err("设备上存在仅大小写不同的 Bundle ID，拒绝覆盖安装".into());
         }
-        self.supplement_plugins(&mut apps).await;
+        self.supplement_plugins(&mut apps, true).await;
         Ok(apps.pop())
     }
 
     pub async fn renewal_apps(&mut self) -> Result<Vec<App>> {
         let mut apps = self.app_inventory(true).await?;
-        self.supplement_plugins(&mut apps).await;
+        self.supplement_plugins(&mut apps, false).await;
         Ok(apps)
     }
 
@@ -795,7 +858,7 @@ impl Session {
         &mut self,
         archive: &PackedIpa,
         expected_id: &str,
-        new_install_only: bool,
+        installed: Option<&App>,
         nonce: &str,
         on_request: impl FnOnce(),
         mut progress: impl FnMut(String),
@@ -863,12 +926,14 @@ impl Session {
                 Ok(())
             })
             .await?;
-        if new_install_only {
-            // An installation outside SideRescue may have finished during a long upload.
-            progress("上传完成，正在确认目标 App 仍未安装…".into());
-            if self.is_installed(expected_id).await? {
-                return Err("上传期间目标 App 已安装，已停止以避免覆盖。请重新核对设备清单".into());
-            }
+        // An installation outside SideRescue may have finished during a long upload.
+        progress("上传完成，正在复核目标 App…".into());
+        let changed = match installed {
+            None => self.is_installed(expected_id).await?,
+            Some(previous) => self.installed_target(expected_id).await?.as_ref() != Some(previous),
+        };
+        if changed {
+            return Err("上传期间目标 App 或签名权限已变化，已停止安装。请重新核对设备清单".into());
         }
         progress("上传完成，正在连接安装服务…".into());
         let mut proxy = self.service("com.apple.mobile.installation_proxy").await?;
@@ -1023,7 +1088,7 @@ fn plugin_counts(apps: &[App]) -> String {
                 independent: ids,
             } => {
                 complete += 1;
-                shared += n;
+                shared += n.len();
                 independent += ids.len();
             }
         }
@@ -1047,7 +1112,7 @@ pub async fn inspect(path: PathBuf, command: &str) -> Result<()> {
         "extensions" => {
             let mut apps = session.app_inventory(true).await?;
             println!("Lookup {}", plugin_counts(&apps));
-            if session.browse_plugins(&mut apps).await.is_ok() {
+            if session.browse_plugins(&mut apps, false).await.is_ok() {
                 println!("Lookup + Browse {}", plugin_counts(&apps));
             } else {
                 println!("[WARN] Browse 未完整返回，保留 Lookup 结果");
@@ -1239,8 +1304,8 @@ mod tests {
         assert_eq!(
             app.plugins,
             PluginSignatures::Known {
-                shared: 1,
-                independent: BTreeSet::from(["org.example.app.share".into()])
+                shared: PluginAccess::from([("org.example.app.widget".into(), None)]),
+                independent: PluginAccess::from([("org.example.app.share".into(), None)])
             }
         );
         let summary = plugin_counts(std::slice::from_ref(&app));
@@ -1257,8 +1322,8 @@ mod tests {
         assert_eq!(
             app.read_plugins(&raw),
             PluginSignatures::Known {
-                shared: 0,
-                independent: BTreeSet::from(["org.example.app.widget".into()])
+                shared: PluginAccess::new(),
+                independent: PluginAccess::from([("org.example.app.widget".into(), None)])
             }
         );
         assert_eq!(
@@ -1325,14 +1390,63 @@ mod tests {
                 assert_eq!(
                     plugins["org.example.app"],
                     PluginSignatures::Known {
-                        shared: 1,
-                        independent: BTreeSet::new()
+                        shared: PluginAccess::from([("org.example.app.widget".into(), None)]),
+                        independent: PluginAccess::new()
                     }
                 );
             } else {
                 assert!(result.is_err());
             }
         }
+    }
+
+    #[test]
+    fn overwrite_can_use_richer_browse_claims_only_for_the_same_plugin_identities() {
+        let app = installed_parent();
+        let child = "org.example.app.widget";
+        let parent = "PREFIX.org.example.app";
+        let read = |id: &str, signed: &str, group: Value| {
+            let mut record = plugin(id, signed);
+            let ent = record
+                .as_dictionary_mut()
+                .unwrap()
+                .get_mut("Entitlements")
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap();
+            ent.insert("get-task-allow".into(), true.into());
+            ent.insert("keychain-access-groups".into(), group);
+            app.read_plugins(&Value::Array(vec![record]))
+        };
+        let groups = Value::Array(vec!["PREFIX.shared".into()]);
+        let mut partial = app.read_plugins(&Value::Array(vec![plugin(child, parent)]));
+        assert!(!partial.needs_browse(false));
+        assert!(partial.needs_browse(true));
+        for incompatible in [
+            read("org.example.app.other", parent, groups.clone()),
+            read(child, "PREFIX.org.example.app.widget", groups.clone()),
+            read(child, parent, "malformed".into()),
+        ] {
+            partial.supplement(incompatible, true);
+            assert!(partial.needs_browse(true));
+        }
+        let complete = read(child, parent, groups);
+        let mut incomplete =
+            app.read_plugins(&Value::Array(vec![plugin(child, parent), false.into()]));
+        incomplete.supplement(complete.clone(), true);
+        assert_eq!(incomplete, PluginSignatures::Incomplete);
+        let mut empty = PluginSignatures::Empty;
+        empty.supplement(incomplete.clone(), true);
+        assert_eq!(empty, PluginSignatures::Incomplete);
+        incomplete.supplement(complete.clone(), false);
+        assert_eq!(incomplete, complete);
+        partial.supplement(complete.clone(), true);
+        assert!(!partial.needs_browse(true));
+        partial.supplement(
+            read(child, parent, Value::Array(vec!["PREFIX.other".into()])),
+            true,
+        );
+        assert_eq!(partial, complete);
     }
 
     #[test]

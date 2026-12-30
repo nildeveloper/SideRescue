@@ -1,6 +1,6 @@
 [package]
 name = "siderescue"
-version = "0.5.8"
+version = "0.5.9"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -32,6 +32,7 @@ zeroize = "1"
 rsa = "0.9.10"
 x509-cert = "0.2.5"
 p12-keystore = { package = "isideload-p12-keystore", version = "=0.3.0-rc4" }
+pkcs12 = "=0.2.0-rc.0"
 
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 

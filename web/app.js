@@ -298,14 +298,17 @@ function renderPendingRefresh(pending){
  for(const [id,verified] of Object.entries(pending.profiles||{}))list.append(row(id,null,verified?'已读回':'待确认'));
 }
 function installPending(s){return s.pending_installs?.find(p=>p.bundle_id===s.signed?.bundle_id);}
-function mainProfileInstalled(signed,record){return signed?.extension_mode==='main_profile'&&record?.version!=null;}
 function ipaTarget(s){return s.ipa&&s.selected_team?s.ipa.bundle_id+'.'+s.selected_team:'';}
 function canEmbedKey(mode){return state?.ipa?.supports_key_embedding===true&&mode!=='main_profile';}
 function resetExtensionChoices(ipa){
- el('extension-mode').value='separate';
  const shared=el('main-profile-option');
  shared.disabled=!!ipa?.main_profile_blocker;
- shared.textContent=shared.disabled?'使用主描述文件（不可用）':'使用主描述文件（1 个 App ID，仅新装）';
+ const target=state&&ipaTarget(state);
+ const installed=target&&state.managed_apps?.find(app=>app.id===target);
+ const knownInstalled=installed||(target&&state.pending_installs?.some(record=>record.bundle_id===target&&record.version!=null));
+ const preferMain=!knownInstalled||installed?.extension_mode==='main_profile';
+ el('extension-mode').value=ipa?.extensions.length&&!shared.disabled&&preferMain?'main_profile':'separate';
+ shared.textContent=shared.disabled?'使用主描述文件（不可用）':'使用主描述文件（1 个 App ID）';
  setText('main-profile-blocker',ipa?.main_profile_blocker||'');
  show('main-profile-blocker',shared.disabled);
  el('embed-private-key').checked=false;
@@ -321,13 +324,19 @@ function resetExtensionChoices(ipa){
 }
 function extensionInputs(){return Array.from(document.querySelectorAll('#extension-list input'));}
 function selectedExtensions(){return extensionInputs().filter(input=>input.checked).map(input=>input.value);}
+function extensionWarning(signed){
+ const ids=signed?.unsigned_extensions;
+ return ids?.length?ids.join('、')+' 在原 IPA 中未签名，已按基础权限补签。依赖共享数据等权限的功能可能不可用。':'';
+}
 async function confirmInstall(signed,retry=false){
+ const warning=extensionWarning(signed);
  const message=signed.bundle_id+'\n'+
   (retry?'请确认 iPhone 上的上次安装已经结束。将清理设备暂存并使用当前签名包重试。\n':'')+
   `上传签好的 IPA（${fileSize(signed.archive_size)}）。\n`+
-  (signed.extension_mode==='main_profile'?'使用主描述文件，仅限新装。已安装同一目标时会停止。':'如果应用已存在，将尝试兼容的覆盖安装。')+
+  (signed.extension_mode==='main_profile'?'使用主描述文件。覆盖安装前将复核原签名模式、扩展清单、钥匙串和 App Group。':'如果应用已存在，将尝试兼容的覆盖安装。')+
   (signed.extension_mode==='custom'?'\n仅安装已选扩展，未选扩展的功能会缺失。':'')+
-  (signed.extension_mode==='remove'?'\n本次安装包已省略扩展，相关功能会随替换移除。':'');
+  (signed.extension_mode==='remove'?'\n本次安装包已省略扩展，相关功能会随替换移除。':'')+
+  (warning?'\n'+warning:'');
  if(await confirmAction(retry?'重试安装应用':'安装应用',message,retry?'清理并重试':'安装')){
   await act({action:'install',id:signed.id,confirm:true,retry});
  }
@@ -344,8 +353,7 @@ function renderPendingInstalls(s){
   const signed=s.signed?.bundle_id===install.bundle_id?s.signed:null;
   const imported=importedTarget===install.bundle_id;
   const version=install.version===null?'设备清单无此 App':'设备版本 '+install.version;
-  const installed=mainProfileInstalled(signed,install);
-  const recovery=installed?'主描述文件仅限新装，无法覆盖':signed?'':imported?'原始 IPA 已导入，签名后可重试':'当前没有可用的签名包';
+  const recovery=signed?(install.version!=null?'确认版本，已安装成功时仅需清理暂存':''):imported?'原始 IPA 已导入，签名后可重试':'当前没有可用的签名包';
   const item=row(install.bundle_id,s.inventory_complete?[version,recovery].filter(Boolean).join(' · '):null);
   if(s.inventory_complete){
    const actions=document.createElement('div');actions.className='install-actions';
@@ -365,8 +373,7 @@ function renderPendingInstalls(s){
    button.onclick=async()=>{
     if(await confirmAction('清理安装暂存',install.bundle_id+'\n请确认 iPhone 上的安装已经结束。','确认并清理'))await act({action:'acknowledge_install',bundle_id:install.bundle_id,confirm:true});
    };
-   if(!installed)actions.append(retry);
-   actions.append(button);
+   actions.append(retry,button);
    item.append(actions);
   }
   list.append(item);
@@ -396,6 +403,14 @@ function renderRefresh(){
   const result=existing?'设备已有':report.verified_ids.includes(p.bundle_id)?'已读回':received?'已应答，待核验':'待确认';
   list.append(row(p.bundle_id,date(report.previous_expirations[p.bundle_id])+' → '+date(p.expiration),result));
  }
+}
+function renderP12(s){
+ const plain=s.p12_import_ready&&s.p12_unprotected;
+ tip('p12-status',plain?'warn':'info');
+ setText('p12-status',plain?'这份 P12 的私钥未加密，无需输入密码。请勿分享原文件，导入后可生成加密备份。':s.p12_import_ready?'P12 已暂存，输入密码后导入并启用。':'导入当前团队的有效 RSA 签名证书并用于后续签名。');
+ show('p12-password-label',!plain);
+ if(plain)el('p12-password').value='';
+ show('download-p12',!!s.p12_export_id);
 }
 function render(s){
  state=s;show('workspace',true);show('nav',true);show('unlock',false);
@@ -431,8 +446,7 @@ function render(s){
    for(const v of s.portal.certs)(v.active?c:h).append(row(v.name||v.serial||'开发证书',(v.serial||'')+' · '+date(v.expires),v.active?'日期有效':'无效/未知','◇'));
    if(!s.portal.ids.length)empty(a,'没有 App IDs');for(const v of s.portal.ids)a.append(row(v.name||v.id,v.id,date(v.expires)));
  });
- setText('p12-status',s.p12_import_ready?'P12 已暂存，输入密码后导入并启用。':'导入当前团队的有效 RSA 签名证书并用于后续签名。');
- show('download-p12',!!s.p12_export_id);
+ renderP12(s);
  show('login-box',!s.logged_in);show('account-box',s.logged_in);
  show('restore-box',!s.logged_in&&s.session==='saved');show('clear-session',!s.logged_in&&s.session!=='missing');
  changed('teams',[s.teams,s.selected_team],()=>{const sel=el('team');sel.replaceChildren();for(const t of s.teams){const o=document.createElement('option');o.value=t.id;o.textContent=t.name+' · '+t.kind+' ('+t.id+')';sel.append(o);}if(s.selected_team)sel.value=s.selected_team;});
@@ -446,9 +460,11 @@ function render(s){
  show('extension-options',!!s.ipa?.extensions.length);
  show('signed',!!s.signed);changed('signed',s.signed,()=>{const l=el('signed-info');l.replaceChildren();if(s.signed){l.append(row(s.signed.bundle_id,'签名描述文件 '+s.signed.profiles.length));l.append(row('IPA 安装包',fileSize(s.signed.archive_size)));for(const p of s.signed.profiles)l.append(row(p.bundle_id,'有效期',date(p.expiration)));}});
  const record=installPending(s);
+ const warning=extensionWarning(s.signed);
+ show('extension-warning',!!warning);setText('extension-warning',warning);
  show('install-hint',!!record);
  setText('install-hint',!s.inventory_complete?'请先在上方读回设备清单，核对这款 App 的安装结果。':
-  mainProfileInstalled(s.signed,record)?'目标 App 已安装。请核对安装结果后仅清理暂存。':'可在上方清理暂存并重试安装。');
+  record?.version!=null?'请核对设备版本。已成功时仅需清理暂存，重试会重新核对覆盖条件。':'可在上方清理暂存并重试安装。');
  setText('install',s.task_kind==='install'&&s.error?'重试安装':'确认安装到设备');
  renderBrowserTrust();
  renderTask(s);
@@ -655,7 +671,13 @@ for(const [kind,config] of Object.entries(uploads)){
  el(config.button).onclick=()=>upload(kind);
 }
 el('check-pairing').onclick=()=>act({action:'inventory'});
-el('import-p12').onclick=async()=>{if(!await confirmAction('导入证书','导入的证书将用于当前团队的后续签名和证书备份，可在此切回原签名身份。','导入并启用'))return;const pass=el('p12-password').value;el('p12-password').value='';act({action:'import_certificate',password:pass,confirm:true});};
+el('import-p12').onclick=async()=>{
+ const warning=state.p12_unprotected?'原文件中的私钥未加密，请确认文件来源并妥善保管。\n':'';
+ if(!await confirmAction('导入证书',warning+'导入的证书将用于当前团队的后续签名和证书备份，可在此切回原签名身份。','导入并启用'))return;
+ const pass=state.p12_unprotected?'':el('p12-password').value;
+ el('p12-password').value='';
+ act({action:'import_certificate',password:pass,confirm:true});
+};
 el('restore-signing-identity').onclick=()=>act({action:'restore_signing_identity'});
 el('export-p12').onclick=async()=>{const pass=el('export-password').value;el('export-password').value='';if(pass.length<8){error('导出密码至少需要 8 字符');return;}if(await confirmAction('生成加密证书备份','备份包含私钥，请妥善保存。','生成备份'))act({action:'export_certificate',password:pass,confirm:true});};
 el('download-p12').onclick=async()=>{
@@ -690,7 +712,7 @@ el('sign').onclick=async()=>{
  const embed_private_key=canEmbedKey(extension_mode)&&el('embed-private-key').checked;
  const extensionNote={
   separate:'保留扩展，主 App 和扩展各自使用 App ID。',
-  main_profile:'仅限新装。保留扩展，使用主描述文件，共用 1 个 App ID。扩展可能与主 App 共享钥匙串。iOS 可能拒装或限制扩展功能。',
+  main_profile:'保留扩展，使用主描述文件，共用 1 个 App ID。扩展可能与主 App 共享钥匙串。iOS 可能拒装或限制扩展功能。覆盖安装要求原模式、扩展清单和数据访问权限一致。',
   custom:`保留 ${keep_extensions?.length}/${count} 个扩展，各自注册。未选扩展的功能会缺失。\n${keep_extensions?.join('\n')}`,
   remove:'移除全部扩展，仅签主 App。对应扩展功能会缺失。'
  };

@@ -51,6 +51,12 @@ fn word(bytes: &[u8], index: usize, little: bool) -> Result<u32> {
 }
 
 pub fn read(path: &Path) -> Result<Dictionary> {
+    read_original(path)?.ok_or_else(|| "签名后的可执行文件缺少代码签名".into())
+}
+
+/// Only an absent signature command is optional on input. A damaged signature
+/// or conflicting slices must never be treated as an empty permission request.
+pub(crate) fn read_original(path: &Path) -> Result<Option<Dictionary>> {
     let file = File::open(path)?;
     let bytes = Region {
         file: &file,
@@ -90,7 +96,7 @@ pub fn read(path: &Path) -> Result<Dictionary> {
     entitlements.ok_or_else(|| "Mach-O 缺少架构".into())
 }
 
-fn read_slice(bytes: Region<'_>) -> Result<Dictionary> {
+fn read_slice(bytes: Region<'_>) -> Result<Option<Dictionary>> {
     let header = bytes.read(0, 28)?;
     let (little, header_size) = match word(&header, 0, false)? {
         0xfeed_face => (false, 28),
@@ -120,7 +126,18 @@ fn read_slice(bytes: Region<'_>) -> Result<Dictionary> {
         }
         offset += size;
     }
-    read_signature(signature.ok_or("可执行文件缺少原始代码签名")?)
+    if offset != commands.len() {
+        return Err("Mach-O 加载指令总长度不一致".into());
+    }
+    if let Some(signature) = signature {
+        return read_signature(signature).map(Some);
+    }
+    // Reject missing prerequisites before requesting certificates or App IDs.
+    let prefix = bytes.read(0, header_size + offset as u64 + 16)?;
+    if !apple_codesign_quick::macho::can_add_code_signature(prefix, bytes.size) {
+        return Err("扩展未签名且缺少补签所需的文件结构或空间，请更换 IPA 或移除此扩展".into());
+    }
+    Ok(None)
 }
 
 fn read_signature(signature: Region<'_>) -> Result<Dictionary> {
@@ -164,24 +181,19 @@ fn read_signature(signature: Region<'_>) -> Result<Dictionary> {
 }
 
 #[cfg(test)]
-pub(crate) fn write_signed_fixture(path: &Path, id: &str, team: &str, claims: &Dictionary) {
-    use apple_codesign_quick::{MachOSigningConfig, sign_macho_data};
-
+pub(crate) fn unsigned_fixture() -> Vec<u8> {
     let mut data = vec![0; 512];
-    // Thin ARM64 Mach-O header, two segments and a code signature command.
+    // Thin ARM64 Mach-O with two segments and space for a new signature command.
     for (offset, value) in [
         (0, 0xfeed_facfu32),
         (4, 0x0100_000c),
         (12, 2),
-        (16, 3),
-        (20, 160),
+        (16, 2),
+        (20, 144),
         (32, 0x19),
         (36, 72),
         (104, 0x19),
         (108, 72),
-        (176, 0x1d),
-        (180, 16),
-        (184, 512),
     ] {
         data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -190,6 +202,94 @@ pub(crate) fn write_signed_fixture(path: &Path, id: &str, team: &str, claims: &D
     data[80..88].copy_from_slice(&512u64.to_le_bytes());
     data[112..122].copy_from_slice(b"__LINKEDIT");
     data[144..152].copy_from_slice(&512u64.to_le_bytes());
+    data
+}
+
+#[cfg(test)]
+pub(crate) fn write_signed_fixture(path: &Path, id: &str, team: &str, claims: &Dictionary) {
+    use apple_codesign_quick::{MachOSigningConfig, sign_macho_data};
+
+    let data = unsigned_fixture();
     let config = MachOSigningConfig::new(id, team, claims, None);
     std::fs::write(path, sign_macho_data(path, &data, &config).unwrap()).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Scratch;
+    use std::fs;
+
+    #[test]
+    fn damaged_or_unusable_macho_is_not_an_unsigned_input() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.0.join("extension");
+        let mut data = unsigned_fixture();
+        fs::write(&path, &data).unwrap();
+        assert_eq!(read_original(&path).unwrap(), None);
+        assert!(read(&path).is_err());
+        data[176] = 1; // No padding for a new load command.
+        fs::write(&path, data).unwrap();
+        assert!(read_original(&path).is_err());
+        write_signed_fixture(&path, "example.app.widget", "TEAM", &Dictionary::new());
+        let mut signed = fs::read(&path).unwrap();
+        let start = word(&signed, 184, true).unwrap() as usize;
+        signed[start] ^= 1;
+        fs::write(&path, &signed).unwrap();
+        assert!(read_original(&path).is_err());
+        fs::write(&path, &signed[..start]).unwrap();
+        assert!(read_original(&path).is_err());
+    }
+
+    #[test]
+    fn zero_filled_section_is_not_load_command_padding() {
+        use apple_codesign_quick::{MachOSigningConfig, sign_macho_data};
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.0.join("extension");
+        let claims = Dictionary::new();
+        let config = MachOSigningConfig::new("example.app.widget", "TEAM", &claims, None);
+        let mut data = unsigned_fixture();
+        // Insert one file-backed section before __LINKEDIT. Commands now end at 256.
+        data.copy_within(104..176, 184);
+        data[104..184].fill(0);
+        data[20..24].copy_from_slice(&224u32.to_le_bytes());
+        data[36..40].copy_from_slice(&152u32.to_le_bytes());
+        data[96..100].copy_from_slice(&1u32.to_le_bytes());
+        data[144..152].copy_from_slice(&16u64.to_le_bytes());
+        for start in [256u32, 264, 272] {
+            data[152..156].copy_from_slice(&start.to_le_bytes());
+            fs::write(&path, &data).unwrap();
+            assert_eq!(read_original(&path).is_ok(), start == 272);
+            assert_eq!(sign_macho_data(&path, &data, &config).is_ok(), start == 272);
+        }
+    }
+
+    #[test]
+    fn universal_binary_cannot_mix_unsigned_and_signed_slices() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.0.join("extension");
+        write_signed_fixture(&path, "example.app.widget", "TEAM", &Dictionary::new());
+        let signed = fs::read(&path).unwrap();
+        let unsigned = unsigned_fixture();
+        let mut fat = vec![0; 48];
+        for (pos, value) in [
+            (0, 0xcafe_babeu32),
+            (4, 2),
+            (16, 48),
+            (20, unsigned.len() as u32),
+            (36, 48 + unsigned.len() as u32),
+            (40, signed.len() as u32),
+        ] {
+            fat[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        fat.extend(unsigned);
+        fat.extend(signed);
+        fs::write(&path, fat).unwrap();
+        assert!(
+            read_original(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("不同架构")
+        );
+    }
 }

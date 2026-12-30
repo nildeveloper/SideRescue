@@ -69,6 +69,23 @@ pub fn sign_macho_file(path: &Path, config: &MachOSigningConfig<'_>) -> Result<(
     Ok(())
 }
 
+/// Check an unsigned slice using only its header, load commands and 16 bytes
+/// of prospective padding. Use the same section boundaries as the signer.
+pub fn can_add_code_signature(prefix: Vec<u8>, slice_size: u64) -> bool {
+    let Ok(macho) = ThinMachO::parse(Path::new("<Mach-O header>"), prefix) else {
+        return false;
+    };
+    let Some(offset) = macho.linkedit_command_offset else {
+        return false;
+    };
+    macho.code_signature_command_offset.is_none()
+        && macho.code_signature_command_slot().is_some_and(|slot| {
+            macho.linkedit_file_end(offset).is_ok_and(|end| {
+                end >= slot + LINKEDIT_DATA_COMMAND_SIZE && end as u64 <= slice_size
+            })
+        })
+}
+
 pub fn sign_macho_data(
     path: &Path,
     data: &[u8],
@@ -308,10 +325,7 @@ impl ThinMachO {
             offset = command_end;
         }
 
-        let header_pad_limit = first_section_offset
-            .filter(|offset| *offset > commands_end)
-            .unwrap_or(data.len())
-            .min(data.len());
+        let header_pad_limit = first_section_offset.unwrap_or(data.len()).min(data.len());
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -393,33 +407,20 @@ impl ThinMachO {
         Ok(())
     }
 
+    fn code_signature_command_slot(&self) -> Option<usize> {
+        let start = self.header_size + self.sizeofcmds as usize;
+        let end = start + LINKEDIT_DATA_COMMAND_SIZE;
+        (end <= self.header_pad_limit && self.data[start..end].iter().all(|byte| *byte == 0))
+            .then_some(start)
+    }
+
     fn install_code_signature_command(&mut self, signature_len: usize) -> Result<()> {
-        let command_offset = self.header_size + self.sizeofcmds as usize;
-        let command_end = command_offset + LINKEDIT_DATA_COMMAND_SIZE;
-
-        if command_end > self.header_pad_limit {
-            return Err(CodeSignError::NeedsCodeSignatureAllocation {
+        let command_offset = self.code_signature_command_slot().ok_or_else(|| {
+            CodeSignError::NeedsCodeSignatureAllocation {
                 path: self.path.clone(),
                 signature_len,
-            });
-        }
-
-        if command_end > self.data.len() {
-            return Err(CodeSignError::macho(
-                &self.path,
-                "Mach-O ended before available load command padding",
-            ));
-        }
-
-        if self.data[command_offset..command_end]
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return Err(CodeSignError::NeedsCodeSignatureAllocation {
-                path: self.path.clone(),
-                signature_len,
-            });
-        }
+            }
+        })?;
 
         LittleEndian::write_u32(
             &mut self.data[command_offset..command_offset + 4],
@@ -450,10 +451,12 @@ impl ThinMachO {
             CodeSignError::macho(&self.path, "missing __LINKEDIT segment for code signature")
         })?;
         let linkedit_end = self.linkedit_file_end(linkedit_offset)?;
-        if linkedit_end > self.data.len() {
+        if linkedit_end < command_offset + LINKEDIT_DATA_COMMAND_SIZE
+            || linkedit_end > self.data.len()
+        {
             return Err(CodeSignError::macho(
                 &self.path,
-                "__LINKEDIT extends beyond the Mach-O slice",
+                "invalid __LINKEDIT end for code signature",
             ));
         }
 
