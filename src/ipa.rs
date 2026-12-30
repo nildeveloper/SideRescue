@@ -9,8 +9,9 @@ use crate::{
 use apple_codesign_quick::bundle::ResourceHashes;
 use isideload::sideload::{application::Application, entitlements::DataAccessGroups};
 use plist::{Dictionary, Value};
-use ring::digest::{Context, Digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+use ring::digest::{Context, Digest, SHA256};
 use serde::{Deserialize, Serialize};
+use sha1::{Digest as _, Sha1};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -436,7 +437,8 @@ impl Archive {
             if let Some(size) = entry.size
                 && retains_original(&staged, &entry.relative)
             {
-                let mut sha1 = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+                // Match the signer's SHA-1 backend so ARM64 can use SHA instructions.
+                let mut sha1 = Sha1::new();
                 let mut sha256 = Context::new(&SHA256);
                 stream.read_entry(self.zip.by_index(entry.index)?, size, |chunk| {
                     sha1.update(chunk);
@@ -445,10 +447,7 @@ impl Archive {
                 })?;
                 resources.insert(
                     bundle.join(&entry.relative),
-                    (
-                        sha1.finish().as_ref().try_into()?,
-                        sha256.finish().as_ref().try_into()?,
-                    ),
+                    (sha1.finalize().into(), sha256.finish().as_ref().try_into()?),
                 );
             }
         }
@@ -1004,6 +1003,8 @@ pub(crate) mod tests {
 
     #[test]
     fn resource_hashing_reports_progress_without_staging_a_large_entry() {
+        use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+
         let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
         let path = scratch.0.join("fixture.ipa");
         let size = PROGRESS_CHUNK + ZIP_BUFFER as u64 + 1;
@@ -1016,7 +1017,13 @@ pub(crate) mod tests {
         let resources = archive
             .hash_resources(&bundle, |bytes| progress.push(bytes))
             .unwrap();
-        assert!(resources.contains_key(&bundle.join("payload")));
+        let data = vec![0; size as usize];
+        let (sha1, sha256) = &resources[&bundle.join("payload")];
+        assert_eq!(
+            sha1.as_slice(),
+            digest(&SHA1_FOR_LEGACY_USE_ONLY, &data).as_ref()
+        );
+        assert_eq!(sha256.as_slice(), digest(&SHA256, &data).as_ref());
         assert!(!bundle.join("payload").exists());
         assert!(
             progress
