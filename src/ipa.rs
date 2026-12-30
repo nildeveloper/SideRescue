@@ -1,28 +1,159 @@
-//! Bounded IPA extraction into a private staging directory.
-use crate::{Result, device::App, macho_entitlements, managed, profiles, wildcard};
-use isideload::sideload::entitlements::DataAccessGroups;
+//! IPA signing input and packing with bounded reads from the original archive.
+use crate::{
+    Result,
+    device::{App, Session},
+    macho_entitlements, managed, profiles,
+    storage::Workspace,
+    wildcard,
+};
+use apple_codesign_quick::bundle::ResourceHashes;
+use isideload::sideload::{application::Application, entitlements::DataAccessGroups};
 use plist::{Dictionary, Value};
+use ring::digest::{Context, Digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
-use zip::{CompressionMethod, ZipArchive, read::ZipFileEntry};
+use zip::{
+    CompressionMethod, DateTime, ZipArchive, ZipWriter, read::ZipFileEntry,
+    write::SimpleFileOptions,
+};
 
 pub const MAX_IPA: u64 = 512 * 1024 * 1024;
 pub const MAX_UNPACKED: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 20000;
 const MAX_INFO_PLIST: u64 = 1024 * 1024;
-const EXTRACT_CHUNK: u64 = 4 * 1024 * 1024;
+const PROGRESS_CHUNK: u64 = 4 * 1024 * 1024;
 const ZIP_BUFFER: usize = 128 * 1024;
 
 pub struct Archive {
     zip: ZipArchive<ZipReader>,
-    entries: Vec<(usize, PathBuf)>,
+    entries: Vec<ArchiveEntry>,
     app: PathBuf,
+}
+
+struct ArchiveEntry {
+    relative: PathBuf,
+    index: usize,
+    size: Option<u64>,
+    execute: u32,
+    canonical_name: bool,
+}
+
+impl ArchiveEntry {
+    fn in_signing_bundle(&self) -> bool {
+        self.relative.parent().is_some_and(|parent| {
+            parent.as_os_str().is_empty()
+                || matches!(
+                    parent.extension().and_then(|ext| ext.to_str()),
+                    Some("app" | "appex")
+                )
+                || matches!(
+                    parent
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str()),
+                    Some("Frameworks" | "PlugIns" | "Extensions")
+                )
+        })
+    }
+
+    fn is_bundle_info(&self) -> bool {
+        self.relative
+            .file_name()
+            .is_some_and(|name| name == "Info.plist")
+            && self.in_signing_bundle()
+    }
+
+    fn stage_by_name(&self) -> bool {
+        let name = self.relative.file_name().and_then(|name| name.to_str());
+        !self.canonical_name
+            || self.is_bundle_info()
+            || self.relative.extension().is_some_and(|ext| ext == "dylib")
+            || matches!(name, Some("embedded.mobileprovision" | "CodeResources"))
+            // Keep files at reserved directory paths visible to the existing layout checks.
+            || matches!(name, Some("Frameworks" | "PlugIns" | "Extensions" | "_CodeSignature"))
+                && self.in_signing_bundle()
+    }
+}
+
+pub(crate) struct PackedIpa {
+    pub path: PathBuf,
+    pub size: u64,
+    pub digest: Digest,
+}
+
+struct DigestReader<R> {
+    reader: R,
+    digest: Context,
+}
+
+impl<R: Read> Read for DigestReader<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(output)?;
+        self.digest.update(&output[..count]);
+        Ok(count)
+    }
+}
+
+struct ZipReadProgress<F> {
+    progress: F,
+    buffer: Vec<u8>,
+    bytes: u64,
+    reported: u64,
+}
+
+impl<F: FnMut(u64)> ZipReadProgress<F> {
+    fn new(progress: F) -> Self {
+        Self {
+            progress,
+            buffer: vec![0; ZIP_BUFFER],
+            bytes: 0,
+            reported: 0,
+        }
+    }
+
+    fn read_entry(
+        &mut self,
+        reader: impl Read,
+        size: u64,
+        mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<()> {
+        let mut reader = reader.take(size + 1);
+        let mut remaining = size;
+        loop {
+            let count = match reader.read(&mut self.buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(count as u64)
+                .ok_or("ZIP entry size mismatch")?;
+            consume(&self.buffer[..count])?;
+            self.bytes += count as u64;
+            if self.bytes - self.reported >= PROGRESS_CHUNK {
+                (self.progress)(self.bytes);
+                self.reported = self.bytes;
+            }
+        }
+        if remaining != 0 {
+            return Err("ZIP entry size mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) {
+        if self.bytes > self.reported {
+            (self.progress)(self.bytes);
+        }
+    }
 }
 
 struct ZipReader {
@@ -79,7 +210,7 @@ pub struct IpaInfo {
     pub version: String,
     pub extensions: usize,
 }
-fn info(d: &Dictionary, extensions: usize) -> Result<IpaInfo> {
+pub(crate) fn bundle_identifier(d: &Dictionary) -> Result<&str> {
     let id = d
         .get("CFBundleIdentifier")
         .and_then(Value::as_string)
@@ -93,6 +224,11 @@ fn info(d: &Dictionary, extensions: usize) -> Result<IpaInfo> {
     {
         return Err("invalid bundle identifier".into());
     }
+    Ok(id)
+}
+
+fn info(d: &Dictionary, extensions: usize) -> Result<IpaInfo> {
+    let id = bundle_identifier(d)?;
     let get = |k: &str| {
         d.get(k)
             .and_then(Value::as_string)
@@ -155,7 +291,7 @@ fn checked_entry(
     if *unpacked > MAX_UNPACKED {
         return Err(format!("IPA exceeds {} MiB unpacked", MAX_UNPACKED / (1024 * 1024)).into());
     }
-    Ok(p)
+    Ok(p.components().collect())
 }
 pub fn inspect(path: &Path) -> Result<(Archive, IpaInfo)> {
     let file = fs::File::open(path)?;
@@ -198,7 +334,15 @@ pub fn inspect(path: &Path) -> Result<(Archive, IpaInfo)> {
         {
             extensions += 1;
         }
-        entries.push((i, p));
+        entries.push(ArchiveEntry {
+            index: i,
+            size: (!e.is_dir()).then(|| e.size()),
+            execute: e.unix_mode().unwrap_or_default() & 0o111,
+            canonical_name: p
+                .to_str()
+                .is_some_and(|name| name.as_bytes() == e.name_raw()),
+            relative: p,
+        });
     }
     let (index, app) = main.ok_or("IPA has no main app")?;
     let mut data = Vec::new();
@@ -209,75 +353,258 @@ pub fn inspect(path: &Path) -> Result<(Archive, IpaInfo)> {
         return Err("oversized Info.plist".into());
     }
     let info = info(&plist::from_bytes(&data)?, extensions)?;
+    entries.retain_mut(|entry| {
+        if let Ok(relative) = entry.relative.strip_prefix(&app) {
+            entry.relative = relative.to_owned();
+            true
+        } else {
+            false
+        }
+    });
     Ok((Archive { zip, entries, app }, info))
 }
 impl Archive {
-    pub fn extract(&mut self, root: &Path, mut progress: impl FnMut(u64)) -> Result<PathBuf> {
+    pub(crate) fn bundle_path(&self, root: &Path) -> PathBuf {
+        root.join(&self.app)
+    }
+
+    pub fn stage(&mut self, root: &Path, progress: impl FnMut(u64)) -> Result<PathBuf> {
+        let bundle = self.bundle_path(root);
+        let mut stream = ZipReadProgress::new(progress);
+        let files: BTreeSet<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.size.is_some())
+            .map(|entry| entry.relative.as_path())
+            .collect();
         let mut directories = BTreeSet::new();
-        let mut written = 0;
-        let mut last_report = 0;
-        let mut masked_owner_mode = None;
-        for (index, relative) in &self.entries {
-            let mut entry = self.zip.by_index(*index)?;
-            let directory = if entry.is_dir() {
-                relative.as_path()
+        let mut executables = BTreeSet::new();
+        for entry in &self.entries {
+            let directory = if entry.size.is_none() {
+                entry.relative.as_path()
             } else {
-                relative.parent().ok_or("bad archive path")?
+                entry.relative.parent().ok_or("bad archive path")?
             };
-            if directories.insert(directory) {
-                fs::create_dir_all(root.join(directory))?;
+            if !directories.contains(directory) {
+                for parent in directory
+                    .ancestors()
+                    .take_while(|path| directories.insert(*path))
+                {
+                    if files.contains(parent) {
+                        return Err("ZIP path is both a file and a directory".into());
+                    }
+                }
+                if directories.len() > MAX_FILES {
+                    return Err("too many bundle directories".into());
+                }
+                fs::create_dir_all(bundle.join(directory))?;
             }
-            if entry.is_dir() {
+            if let Some(size) = entry.size
+                && entry.stage_by_name()
+            {
+                stage_file(&mut self.zip, entry, size, &bundle, &mut stream)?;
+                if entry.is_bundle_info()
+                    && let Ok(info) =
+                        plist::from_file::<_, Dictionary>(bundle.join(&entry.relative))
+                    && let Ok(name) = executable_name(&info)
+                {
+                    executables.insert(directory.join(name));
+                }
+            }
+        }
+        for entry in &self.entries {
+            if let Some(size) = entry.size
+                && executables.contains(&entry.relative)
+                && !entry.stage_by_name()
+            {
+                stage_file(&mut self.zip, entry, size, &bundle, &mut stream)?;
+            }
+        }
+        stream.finish();
+        Ok(bundle)
+    }
+
+    pub(crate) fn hash_resources(
+        &mut self,
+        bundle: &Path,
+        progress: impl FnMut(u64),
+    ) -> Result<ResourceHashes> {
+        let staged = bundle_entries(bundle)?;
+        let mut stream = ZipReadProgress::new(progress);
+        let mut resources = ResourceHashes::new();
+        for entry in &self.entries {
+            if let Some(size) = entry.size
+                && retains_original(&staged, &entry.relative)
+            {
+                let mut sha1 = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+                let mut sha256 = Context::new(&SHA256);
+                stream.read_entry(self.zip.by_index(entry.index)?, size, |chunk| {
+                    sha1.update(chunk);
+                    sha256.update(chunk);
+                    Ok(())
+                })?;
+                resources.insert(
+                    bundle.join(&entry.relative),
+                    (
+                        sha1.finish().as_ref().try_into()?,
+                        sha256.finish().as_ref().try_into()?,
+                    ),
+                );
+            }
+        }
+        stream.finish();
+        Ok(resources)
+    }
+
+    pub(crate) fn pack_signed(
+        &mut self,
+        bundle: &Path,
+        resources: &ResourceHashes,
+        output: PathBuf,
+    ) -> Result<PackedIpa> {
+        let staged = bundle_entries(bundle)?;
+        let originals: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                retains_original(&staged, &entry.relative)
+                    && resources.contains_key(&bundle.join(&entry.relative))
+            })
+            .collect();
+        let total_size: u64 = staged
+            .values()
+            .copied()
+            .flatten()
+            .chain(originals.iter().filter_map(|entry| entry.size))
+            .sum();
+        if total_size > MAX_UNPACKED || staged.len() + originals.len() > MAX_FILES {
+            return Err("签名 IPA 超过解包大小或文件数量上限".into());
+        }
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&output)?;
+        let mut zip = ZipWriter::new(BufWriter::with_capacity(ZIP_BUFFER, file));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (relative, size) in staged {
+            let path = self.app.join(&relative);
+            let target = path.to_str().ok_or("non-UTF8 signed ZIP path")?;
+            let Some(size) = size else {
+                zip.add_directory(target, options.unix_permissions(0o755))?;
                 continue;
-            }
-            let path = root.join(relative);
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
-            if masked_owner_mode.is_none() {
-                masked_owner_mode = Some(file.metadata()?.permissions().mode() & 0o600 != 0o600);
-            }
-            let size = entry.size();
-            let mut output = BufWriter::with_capacity(size.min(ZIP_BUFFER as u64) as usize, file);
-            let mut input = entry.by_ref().take(size + 1);
-            let mut copied = 0;
-            loop {
-                let bytes = std::io::copy(&mut input.by_ref().take(EXTRACT_CHUNK), &mut output)?;
-                copied += bytes;
-                written += bytes;
-                if written - last_report >= EXTRACT_CHUNK {
-                    progress(written);
-                    last_report = written;
-                }
-                if bytes < EXTRACT_CHUNK {
-                    break;
-                }
-            }
-            if copied != size {
-                return Err("ZIP extraction size mismatch".into());
-            }
-            output.flush()?;
-            if let Some(mode) = entry.unix_mode() {
-                let execute = mode & 0o111;
-                if execute != 0 || masked_owner_mode == Some(true) {
-                    fs::set_permissions(path, fs::Permissions::from_mode(0o600 | execute))?;
-                }
+            };
+            let input =
+                BufReader::with_capacity(ZIP_BUFFER, fs::File::open(bundle.join(relative))?);
+            let mode = 0o644 | (input.get_ref().metadata()?.permissions().mode() & 0o111);
+            // Keep rewritten files stored to avoid a compression pass in Pocket.
+            zip.start_file(target, options.unix_permissions(mode))?;
+            if io::copy(&mut input.take(size + 1), &mut zip)? != size {
+                return Err("签名目标在打包期间大小发生变化".into());
             }
         }
-        if written > last_report {
-            progress(written);
+        for entry in originals {
+            let original = self.zip.by_index_raw(entry.index)?;
+            let modified = original.last_modified().unwrap_or_else(DateTime::default);
+            zip.raw_copy_file_touch(original, modified, Some(0o644 | entry.execute))?;
         }
-        Ok(root.join(&self.app))
+        zip.finish()?.flush()?;
+        let (digest, size) = hash_reader(BufReader::with_capacity(
+            ZIP_BUFFER,
+            fs::File::open(&output)?,
+        ))?;
+        Ok(PackedIpa {
+            path: output,
+            size,
+            digest,
+        })
     }
 }
+
+fn stage_file(
+    zip: &mut ZipArchive<ZipReader>,
+    entry: &ArchiveEntry,
+    size: u64,
+    bundle: &Path,
+    stream: &mut ZipReadProgress<impl FnMut(u64)>,
+) -> Result<()> {
+    let mode = 0o600 | entry.execute;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(bundle.join(&entry.relative))?;
+    if file.metadata()?.permissions().mode() & 0o777 != mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    let mut output = BufWriter::with_capacity(size.min(ZIP_BUFFER as u64) as usize, file);
+    stream.read_entry(zip.by_index(entry.index)?, size, |chunk| {
+        output.write_all(chunk)
+    })?;
+    output.flush()?;
+    Ok(())
+}
+
+fn retains_original(staged: &BTreeMap<PathBuf, Option<u64>>, path: &Path) -> bool {
+    !staged.contains_key(path)
+        && path.parent().is_some_and(|parent| {
+            parent.as_os_str().is_empty() || staged.get(parent) == Some(&None)
+        })
+}
+
+fn hash_reader(reader: impl Read) -> Result<(Digest, u64)> {
+    let mut input = DigestReader {
+        reader,
+        digest: Context::new(&SHA256),
+    };
+    let size = io::copy(&mut input, &mut io::sink())?;
+    Ok((input.digest.finish(), size))
+}
+
+fn bundle_entries(root: &Path) -> Result<BTreeMap<PathBuf, Option<u64>>> {
+    let mut directories = vec![root.to_owned()];
+    let mut entries = BTreeMap::new();
+    let mut total = 0u64;
+    while let Some(directory) = directories.pop() {
+        for item in fs::read_dir(directory)? {
+            let item = item?;
+            let path = item.path();
+            let kind = item.file_type()?;
+            let relative = path.strip_prefix(root)?;
+            if relative.to_str().is_none_or(|name| name.contains('\\')) {
+                return Err("invalid bundle path".into());
+            }
+            if entries.len() >= MAX_FILES {
+                return Err("too many bundle entries".into());
+            }
+            let size = if kind.is_file() {
+                let size = item.metadata()?.len();
+                total = total.checked_add(size).ok_or("size overflow")?;
+                if total > MAX_UNPACKED {
+                    return Err(
+                        format!("bundle exceeds {} MiB", MAX_UNPACKED / (1024 * 1024)).into(),
+                    );
+                }
+                Some(size)
+            } else if kind.is_dir() {
+                directories.push(path.clone());
+                None
+            } else {
+                return Err("symbolic links or special files are not supported".into());
+            };
+            entries.insert(relative.to_owned(), size);
+        }
+    }
+    Ok(entries)
+}
+
 pub fn bundle_info(path: &Path) -> Result<IpaInfo> {
     let d: Dictionary = plist::from_file(path.join("Info.plist"))?;
     info(&d, 0)
 }
 
-pub fn bundle_executable(path: &Path, info: &Dictionary) -> Result<PathBuf> {
+fn executable_name(info: &Dictionary) -> Result<&str> {
     let name = info
         .get("CFBundleExecutable")
         .and_then(Value::as_string)
@@ -287,7 +614,11 @@ pub fn bundle_executable(path: &Path, info: &Dictionary) -> Result<PathBuf> {
     {
         return Err("应用的可执行文件名称不是单一文件名".into());
     }
-    let executable = path.join(name);
+    Ok(name)
+}
+
+pub fn bundle_executable(path: &Path, info: &Dictionary) -> Result<PathBuf> {
+    let executable = path.join(executable_name(info)?);
     if !fs::symlink_metadata(&executable)?.is_file() {
         return Err("应用的可执行文件不是常规文件".into());
     }
@@ -346,6 +677,38 @@ pub fn bundle_paths(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(bundles)
 }
 
+pub(crate) fn signing_application(root: &Path, mode: ExtensionMode) -> Result<Application> {
+    validate_signing_paths(root)?;
+    let app = Application::new(root.to_owned()).map_err(|_| "无法读取主 App 和扩展的签名信息")?;
+    let extensions = app.bundle.app_extensions();
+    if mode == ExtensionMode::Remove && !extensions.is_empty() {
+        return Err("IPA 含有当前无法安全移除的扩展，不能按仅主 App 签名".into());
+    }
+
+    // The developer API provisions the direct extensions of the main app.
+    // The signer reaches those extensions through PlugIns.
+    let plugins = root.join("PlugIns");
+    let signable: BTreeSet<_> = extensions
+        .iter()
+        .map(|ext| ext.bundle_dir.as_path())
+        .filter(|path| path.parent() == Some(plugins.as_path()))
+        .collect();
+    let children: Vec<_> = bundle_paths(root)?
+        .into_iter()
+        .filter(|path| path != root)
+        .collect();
+    if children
+        .iter()
+        .any(|path| !signable.contains(path.as_path()))
+    {
+        return Err("此 IPA 含有当前签名器无法签装的扩展或嵌套 App".into());
+    }
+    if mode == ExtensionMode::Shared && children.len() != extensions.len() {
+        return Err("此 IPA 含有当前签名器无法共用描述文件的嵌套目标".into());
+    }
+    Ok(app)
+}
+
 pub fn remove_extensions(root: &Path) -> Result<()> {
     for path in bundle_paths(root)?.into_iter().rev() {
         if path.extension().is_some_and(|ext| ext == "appex") {
@@ -357,6 +720,7 @@ pub fn remove_extensions(root: &Path) -> Result<()> {
 
 pub struct VerifiedIpa {
     pub profiles: Vec<profiles::Profile>,
+    pub(crate) shared: Option<wildcard::Proof>,
     main_access_groups: DataAccessGroups,
 }
 
@@ -366,14 +730,14 @@ pub fn verify_signed(
     udid: &str,
     expected: &str,
     certificate_fingerprint: &str,
-    shared: Option<&wildcard::Proof>,
+    shared: Option<wildcard::Proof>,
 ) -> Result<VerifiedIpa> {
     let mut profiles = Vec::new();
     let mut ids = BTreeSet::new();
     let mut main_access_groups = None;
     for path in bundle_paths(root)? {
         let details: Dictionary = plist::from_file(path.join("Info.plist"))?;
-        let id = info(&details, 0)?.bundle_id;
+        let id = bundle_identifier(&details)?.to_owned();
         if path == root && id != expected {
             return Err("signed bundle identifier does not equal confirmed target".into());
         }
@@ -382,7 +746,7 @@ pub fn verify_signed(
         }
         let raw = fs::read(path.join("embedded.mobileprovision"))?;
         let p = profiles::parse(&raw)?;
-        let authorized = match shared {
+        let authorized = match &shared {
             Some(proof) => p.bundle_id == proof.profile_id && wildcard::covers(&p.bundle_id, &id),
             None => p.bundle_id == id,
         };
@@ -401,7 +765,7 @@ pub fn verify_signed(
             .map_err(|error| format!("无法读取签名目标 {id} 的实际权限。{error}"))?;
         let groups = DataAccessGroups::read(&claims)
             .map_err(|error| format!("签名目标 {id} 的组权限格式无效。{error}"))?;
-        if let Some(proof) = shared {
+        if let Some(proof) = &shared {
             proof.verify_bundle(&id, &raw, &claims)?;
         } else {
             for key in [
@@ -423,11 +787,12 @@ pub fn verify_signed(
             profiles.push(p);
         }
     }
-    if let Some(proof) = shared {
+    if let Some(proof) = &shared {
         proof.check_targets(&ids)?;
     }
     Ok(VerifiedIpa {
         profiles,
+        shared,
         main_access_groups: main_access_groups.ok_or("签名产物缺少主 App 的权限")?,
     })
 }
@@ -471,68 +836,106 @@ fn overwrite_readback<'a>(
     Ok(access)
 }
 
-pub fn preflight_overwrite(
-    root: &Path,
-    expected: &str,
-    team: &str,
-    old: &[profiles::Profile],
-    installed: &[App],
-    extension_mode: ExtensionMode,
-) -> Result<()> {
-    if let Some(app) = installed.iter().find(|app| app.id == expected) {
-        // The caller has already verified the staged bundle has no child app in Remove mode.
-        let has_child_bundles = extension_mode != ExtensionMode::Remove
-            && bundle_paths(root)?.iter().any(|path| path != root);
-        overwrite_readback(app, team, old, has_child_bundles, extension_mode)?;
-    }
-    Ok(())
+pub(crate) struct InstalledApp {
+    app: App,
+    profiles: Vec<profiles::Profile>,
+    raw_profiles: Vec<Vec<u8>>,
 }
 
-pub fn check_overwrite(
-    expected: &str,
-    signed: &VerifiedIpa,
-    old: &[profiles::Profile],
-    installed: &[App],
-    extension_mode: ExtensionMode,
-) -> Result<()> {
-    let Some(app) = installed.iter().find(|a| a.id == expected) else {
-        return Ok(());
-    };
-    let main = signed
-        .profiles
-        .iter()
-        .find(|p| p.bundle_id == expected)
-        .ok_or("signed app is missing its main profile")?;
-    let (installed_identifier, installed_groups) = overwrite_readback(
-        app,
-        &main.team,
-        old,
-        signed.profiles.len() > 1,
-        extension_mode,
-    )?;
-    let profile_identifier = main
-        .entitlements
-        .get("application-identifier")
-        .and_then(Value::as_string);
-    if !managed::matches_main(app, main) || Some(installed_identifier) != profile_identifier {
-        return Err("已安装 App 的签名团队或应用标识不兼容，拒绝覆盖安装".into());
+impl InstalledApp {
+    pub(crate) async fn read(device: &mut Session, id: &str) -> Result<Option<Self>> {
+        let Some(app) = device.apps().await?.into_iter().find(|app| app.id == id) else {
+            return Ok(None);
+        };
+        let raw_profiles = device.raw_profiles().await?;
+        let (profiles, failed) = profiles::parse_all(&raw_profiles);
+        if failed != 0 {
+            return Err("设备上有无法解析的旧描述文件，无法安全覆盖安装".into());
+        }
+        Ok(Some(Self {
+            app,
+            profiles,
+            raw_profiles,
+        }))
     }
-    if !installed_groups.same_effective_groups(&signed.main_access_groups, installed_identifier) {
-        return Err(
-            "已安装 App 的钥匙串组或 App Group 与新签名不同，拒绝覆盖安装以保护原数据".into(),
-        );
+
+    pub(crate) fn preflight(&self, root: &Path, team: &str, mode: ExtensionMode) -> Result<()> {
+        // The caller has already verified the staged bundle has no child app in Remove mode.
+        let has_child_bundles =
+            mode != ExtensionMode::Remove && bundle_paths(root)?.iter().any(|path| path != root);
+        overwrite_readback(&self.app, team, &self.profiles, has_child_bundles, mode)?;
+        Ok(())
     }
-    if old
-        .iter()
-        .filter(|p| p.bundle_id == expected && p.team == main.team)
-        .any(|p| p.entitlements != main.entitlements || p.prefixes != main.prefixes)
-    {
-        return Err(format!(
-            "existing app {expected} permissions cannot be proven compatible; refusing overwrite"
-        )
-        .into());
+
+    pub(crate) fn check_shared(
+        &self,
+        proof: &wildcard::Proof,
+        ws: &Workspace,
+        team: &str,
+        udid: &str,
+    ) -> Result<()> {
+        proof.check_overwrite(ws, team, udid, &self.app, &self.raw_profiles)
     }
-    Ok(())
+}
+
+impl VerifiedIpa {
+    pub(crate) fn check_overwrite(
+        &self,
+        installed: &InstalledApp,
+        ws: &Workspace,
+        udid: &str,
+        mode: ExtensionMode,
+    ) -> Result<()> {
+        if let Some(proof) = &self.shared {
+            let main = self.profiles.first().ok_or("通配签名缺少描述文件")?;
+            return installed.check_shared(proof, ws, &main.team, udid);
+        }
+        self.check_separate_overwrite(&installed.app, &installed.profiles, mode)
+    }
+
+    fn check_separate_overwrite(
+        &self,
+        app: &App,
+        old: &[profiles::Profile],
+        extension_mode: ExtensionMode,
+    ) -> Result<()> {
+        let main = self
+            .profiles
+            .iter()
+            .find(|p| p.bundle_id == app.id)
+            .ok_or("signed app is missing its main profile")?;
+        let (installed_identifier, installed_groups) = overwrite_readback(
+            app,
+            &main.team,
+            old,
+            self.profiles.len() > 1,
+            extension_mode,
+        )?;
+        let profile_identifier = main
+            .entitlements
+            .get("application-identifier")
+            .and_then(Value::as_string);
+        if !managed::matches_main(app, main) || Some(installed_identifier) != profile_identifier {
+            return Err("已安装 App 的签名团队或应用标识不兼容，拒绝覆盖安装".into());
+        }
+        if !installed_groups.same_effective_groups(&self.main_access_groups, installed_identifier) {
+            return Err(
+                "已安装 App 的钥匙串组或 App Group 与新签名不同，拒绝覆盖安装以保护原数据".into(),
+            );
+        }
+        if old
+            .iter()
+            .filter(|p| p.bundle_id == app.id && p.team == main.team)
+            .any(|p| p.entitlements != main.entitlements || p.prefixes != main.prefixes)
+        {
+            return Err(format!(
+                "existing app {} permissions cannot be proven compatible; refusing overwrite",
+                app.id
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 #[cfg(test)]
 pub(crate) mod tests {
@@ -542,6 +945,14 @@ pub(crate) mod tests {
         storage::Scratch,
     };
     use std::time::{Duration, SystemTime};
+
+    pub(crate) fn verified_fixture() -> VerifiedIpa {
+        VerifiedIpa {
+            profiles: Vec::new(),
+            shared: None,
+            main_access_groups: DataAccessGroups::read(&Dictionary::new()).unwrap(),
+        }
+    }
 
     fn group_claims(keychain: &[&str], app_groups: &[&str]) -> Dictionary {
         [
@@ -592,20 +1003,251 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn extraction_reports_progress_inside_a_large_entry() {
+    fn resource_hashing_reports_progress_without_staging_a_large_entry() {
         let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
         let path = scratch.0.join("fixture.ipa");
-        let size = EXTRACT_CHUNK + 1;
+        let size = PROGRESS_CHUNK + ZIP_BUFFER as u64 + 1;
         write_ipa(&path, size);
         let mut progress = Vec::new();
         let (mut archive, info) = inspect(&path).unwrap();
         assert_eq!(info.bundle_id, "com.example.app");
-        let bundle = archive
-            .extract(&scratch.0, |bytes| progress.push(bytes))
-            .unwrap();
+        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
         assert_eq!(bundle_info(&bundle).unwrap().bundle_id, "com.example.app");
-        assert_eq!(fs::metadata(bundle.join("payload")).unwrap().len(), size);
-        assert!(progress.iter().any(|bytes| *bytes >= EXTRACT_CHUNK));
+        let resources = archive
+            .hash_resources(&bundle, |bytes| progress.push(bytes))
+            .unwrap();
+        assert!(resources.contains_key(&bundle.join("payload")));
+        assert!(!bundle.join("payload").exists());
+        assert!(
+            progress
+                .iter()
+                .any(|bytes| (PROGRESS_CHUNK..size).contains(bytes))
+        );
+        assert_eq!(progress.last(), Some(&size));
+    }
+
+    #[test]
+    fn packing_reuses_only_unchanged_deflated_resources() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let source_path = scratch.0.join("original.ipa");
+        let mut source = ZipWriter::new(fs::File::create(&source_path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut info = Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), "com.example.app".into());
+        source
+            .start_file("Payload/Example.app/Info.plist", options)
+            .unwrap();
+        plist::to_writer_xml(&mut source, &info).unwrap();
+        let untouched = "Payload/Example.app/resource.txt";
+        let adjusted = "Payload/Example.app/adjusted.txt";
+        let removed = "Payload/Example.app/PlugIns/Removed.appex/removed.txt";
+        for name in [untouched, adjusted, removed] {
+            source.start_file(name, options).unwrap();
+            source.write_all(b"original resource").unwrap();
+        }
+        source.finish().unwrap();
+
+        let (mut archive, _) = inspect(&source_path).unwrap();
+        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
+        let resources = archive.hash_resources(&bundle, |_| {}).unwrap();
+        assert_eq!(resources.len(), 3);
+        fs::write(bundle.join("adjusted.txt"), b"modified resource").unwrap();
+        remove_extensions(&bundle).unwrap();
+        let package = archive
+            .pack_signed(&bundle, &resources, scratch.0.join("signed.ipa"))
+            .unwrap();
+        let output = fs::read(&package.path).unwrap();
+        assert_eq!(
+            package.digest.as_ref(),
+            ring::digest::digest(&SHA256, &output).as_ref()
+        );
+
+        let file_data = |bytes: &[u8]| {
+            let mut zip = ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+            let entry = zip.by_name(untouched).unwrap();
+            let start = entry.data_start().unwrap() as usize;
+            bytes[start..start + entry.compressed_size() as usize].to_vec()
+        };
+        assert_eq!(
+            file_data(&fs::read(source_path).unwrap()),
+            file_data(&output)
+        );
+        let mut packed = ZipArchive::new(io::Cursor::new(output)).unwrap();
+        assert!(packed.by_name(removed).is_err());
+        let mut changed = packed.by_name(adjusted).unwrap();
+        assert_eq!(changed.compression(), CompressionMethod::Stored);
+        let mut content = String::new();
+        changed.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "modified resource");
+    }
+
+    #[test]
+    fn archive_resources_match_directory_signatures_for_nested_bundles() {
+        use apple_codesign_quick::{BundleSigningSettings, sign_bundle};
+
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let directory = scratch.0.join("reference.app");
+        let extension = "PlugIns/Widget.appex";
+        let framework = "Frameworks/Helper.framework";
+        let main_id = "com.example.app";
+        let extension_id = "com.example.app.Widget";
+        let mut settings = BundleSigningSettings::new("TEAM", Dictionary::new(), None);
+        for (relative, id) in [
+            ("", main_id),
+            (extension, extension_id),
+            (framework, "com.example.helper"),
+        ] {
+            let bundle = directory.join(relative);
+            fs::create_dir_all(bundle.join("en.lproj")).unwrap();
+            fs::create_dir_all(bundle.join("_CodeSignature")).unwrap();
+            let info = Dictionary::from_iter([
+                ("CFBundleIdentifier", id),
+                ("CFBundleExecutable", "Executable"),
+            ]);
+            plist::to_file_xml(bundle.join("Info.plist"), &info).unwrap();
+            macho_entitlements::write_signed_fixture(
+                &bundle.join("Executable"),
+                id,
+                "TEAM",
+                &Dictionary::new(),
+            );
+            fs::write(bundle.join("en.lproj/fixture.strings"), id).unwrap();
+            fs::write(
+                bundle.join("_CodeSignature/CodeResources"),
+                b"old resource seal",
+            )
+            .unwrap();
+        }
+        settings.entitlements_by_bundle_id.insert(
+            extension_id.into(),
+            group_claims(&["TEAM.com.example.app.Widget"], &[]),
+        );
+        let library = "Frameworks/Helper.dylib";
+        macho_entitlements::write_signed_fixture(
+            &directory.join(library),
+            library,
+            "TEAM",
+            &Dictionary::new(),
+        );
+        let replaced = "fixture.bin";
+        fs::write(directory.join(replaced), b"original payload").unwrap();
+        let replaced_by_dir = "replaced-by-directory";
+        fs::write(directory.join(replaced_by_dir), b"another original payload").unwrap();
+
+        let source_path = scratch.0.join("source.ipa");
+        let mut source = ZipWriter::new(fs::File::create(&source_path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let app = "Payload/Example.app";
+        for (relative, size) in bundle_entries(&directory).unwrap() {
+            if size.is_some() {
+                source
+                    .start_file(format!("{app}/{}", relative.display()), options)
+                    .unwrap();
+                io::copy(
+                    &mut fs::File::open(directory.join(relative)).unwrap(),
+                    &mut source,
+                )
+                .unwrap();
+            }
+        }
+        source.finish().unwrap();
+
+        let (mut archive, _) = inspect(&source_path).unwrap();
+        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
+        let hashes = archive.hash_resources(&bundle, |_| {}).unwrap();
+        assert_eq!(hashes.len(), 5);
+        assert!(hashes.keys().all(|path| !path.exists()));
+        fs::remove_file(directory.join(replaced_by_dir)).unwrap();
+        for bundle in [&directory, &bundle] {
+            fs::write(bundle.join(replaced), b"rewritten payload").unwrap();
+            fs::create_dir(bundle.join(replaced_by_dir)).unwrap();
+        }
+        sign_bundle(&directory, &settings).unwrap();
+        settings.resource_hashes = Some(&hashes);
+        sign_bundle(&bundle, &settings).unwrap();
+
+        let package = archive
+            .pack_signed(&bundle, &hashes, scratch.0.join("signed.ipa"))
+            .unwrap();
+        let mut output = ZipArchive::new(fs::File::open(package.path).unwrap()).unwrap();
+        let expected = bundle_entries(&directory).unwrap();
+        assert_eq!(output.len(), expected.len());
+        for (relative, size) in expected {
+            if size.is_some() {
+                let mut contents = Vec::new();
+                output
+                    .by_name(&format!("{app}/{}", relative.display()))
+                    .unwrap()
+                    .read_to_end(&mut contents)
+                    .unwrap();
+                assert_eq!(
+                    contents,
+                    fs::read(directory.join(&relative)).unwrap(),
+                    "{}",
+                    relative.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_corrupt_archive_resource_is_rejected_before_reusing_compressed_bytes() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.0.join("corrupt.ipa");
+        write_ipa(&path, 32);
+        let start = ZipArchive::new(fs::File::open(&path).unwrap())
+            .unwrap()
+            .by_name("Payload/Example.app/payload")
+            .unwrap()
+            .data_start()
+            .unwrap();
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(start)).unwrap();
+        file.write_all(&[1]).unwrap();
+        drop(file);
+        let (mut archive, _) = inspect(&path).unwrap();
+        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
+        assert!(archive.hash_resources(&bundle, |_| {}).is_err());
+    }
+
+    #[test]
+    fn staging_keeps_invalid_signing_containers_visible_to_validation() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.0.join("invalid-layout.ipa");
+        let mut source = ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let info = Dictionary::from_iter([
+            ("CFBundleIdentifier", "com.example.app"),
+            ("CFBundleExecutable", "Executable"),
+        ]);
+        source
+            .start_file("Payload/Example.app/Info.plist", options)
+            .unwrap();
+        plist::to_writer_binary(&mut source, &info).unwrap();
+        for name in ["Executable", "Frameworks"] {
+            source
+                .start_file(format!("Payload/Example.app/{name}"), options)
+                .unwrap();
+            source.write_all(b"fixture").unwrap();
+        }
+        source.finish().unwrap();
+        let (mut archive, _) = inspect(&path).unwrap();
+        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
+        assert!(bundle.join("Frameworks").is_file());
+        assert!(validate_signing_paths(&bundle).is_err());
+    }
+
+    #[test]
+    fn pack_inventory_accepts_bundles_within_the_extraction_limit() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let size = 600 * 1024 * 1024;
+        fs::File::create(scratch.0.join("large-resource"))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let entries = bundle_entries(&scratch.0).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[Path::new("large-resource")], Some(size));
     }
 
     #[test]
@@ -661,6 +1303,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn signing_rejects_unprovisioned_extensions_during_preparation() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let root = scratch.0.join("Example.app");
+        let extension = root.join("Extensions/Widget.appex");
+        for (path, id) in [(&root, "example.app"), (&extension, "example.app.Widget")] {
+            fs::create_dir_all(path).unwrap();
+            let info = Dictionary::from_iter([
+                ("CFBundleIdentifier", id),
+                ("CFBundleExecutable", "Executable"),
+            ]);
+            plist::to_file_binary(path.join("Info.plist"), &info).unwrap();
+            fs::write(path.join("Executable"), b"fixture").unwrap();
+        }
+        let reason = signing_application(&root, ExtensionMode::Separate)
+            .err()
+            .expect("unsupported extension should fail during preparation")
+            .to_string();
+        assert!(reason.contains("无法签装"), "{reason}");
+        fs::rename(root.join("Extensions"), root.join("PlugIns")).unwrap();
+        assert!(signing_application(&root, ExtensionMode::Separate).is_ok());
+        assert!(signing_application(&root, ExtensionMode::Shared).is_ok());
+        remove_extensions(&root).unwrap();
+        assert!(signing_application(&root, ExtensionMode::Remove).is_ok());
+    }
+
+    #[test]
     fn declared_removal_only_relaxes_the_existing_extension_preservation_check() {
         let main = profiles::parse(&synthetic_cms(&sample())).unwrap();
         let mut extension = main.clone();
@@ -669,38 +1337,24 @@ pub(crate) mod tests {
         let mut app = installed_app(&main, &main.entitlements);
         let signed = VerifiedIpa {
             profiles: vec![main.clone()],
+            shared: None,
             main_access_groups: DataAccessGroups::read(&main.entitlements).unwrap(),
         };
         assert!(
-            check_overwrite(
-                &main.bundle_id,
-                &signed,
-                &old,
-                std::slice::from_ref(&app),
-                ExtensionMode::Separate
-            )
-            .is_err()
+            signed
+                .check_separate_overwrite(&app, &old, ExtensionMode::Separate)
+                .is_err()
         );
         assert!(
-            check_overwrite(
-                &main.bundle_id,
-                &signed,
-                &old,
-                std::slice::from_ref(&app),
-                ExtensionMode::Remove
-            )
-            .is_ok()
+            signed
+                .check_separate_overwrite(&app, &old, ExtensionMode::Remove)
+                .is_ok()
         );
         app.team = Some("OTHER".into());
         assert!(
-            check_overwrite(
-                &main.bundle_id,
-                &signed,
-                &old,
-                &[app],
-                ExtensionMode::Remove
-            )
-            .is_err()
+            signed
+                .check_separate_overwrite(&app, &old, ExtensionMode::Remove)
+                .is_err()
         );
     }
 
@@ -766,17 +1420,17 @@ pub(crate) mod tests {
         let mut app = installed_app(&profile, &candidate_groups);
         let signed = VerifiedIpa {
             profiles: vec![profile.clone()],
+            shared: None,
             main_access_groups: DataAccessGroups::read(&candidate_groups).unwrap(),
         };
         let accepts = |app| {
-            check_overwrite(
-                &profile.bundle_id,
-                &signed,
-                std::slice::from_ref(&profile),
-                &[app],
-                ExtensionMode::Separate,
-            )
-            .is_ok()
+            signed
+                .check_separate_overwrite(
+                    &app,
+                    std::slice::from_ref(&profile),
+                    ExtensionMode::Separate,
+                )
+                .is_ok()
         };
         assert!(accepts(app.clone()));
         for different in [
@@ -804,6 +1458,7 @@ pub(crate) mod tests {
         profile.entitlements.extend(group_claims(&["TEAM.*"], &[]));
         let signed = VerifiedIpa {
             profiles: vec![profile.clone()],
+            shared: None,
             main_access_groups: DataAccessGroups::read(&group_claims(
                 &["TEAM.com.example.app"],
                 &[],
@@ -812,14 +1467,13 @@ pub(crate) mod tests {
         };
         let app = installed_app(&profile, &Dictionary::new());
         assert!(
-            check_overwrite(
-                &profile.bundle_id,
-                &signed,
-                std::slice::from_ref(&profile),
-                &[app],
-                ExtensionMode::Separate,
-            )
-            .is_ok()
+            signed
+                .check_separate_overwrite(
+                    &app,
+                    std::slice::from_ref(&profile),
+                    ExtensionMode::Separate
+                )
+                .is_ok()
         );
     }
 
@@ -830,18 +1484,15 @@ pub(crate) mod tests {
         let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
         let bundle = scratch.0.join("Example.app");
         fs::create_dir_all(bundle.join("Watch/Companion.app")).unwrap();
-        let preflight = |installed| {
-            preflight_overwrite(
-                &bundle,
-                &profile.bundle_id,
-                &profile.team,
-                std::slice::from_ref(&profile),
-                installed,
-                ExtensionMode::Separate,
-            )
+        let installed = InstalledApp {
+            app,
+            profiles: vec![profile.clone()],
+            raw_profiles: Vec::new(),
         };
-        assert!(preflight(&[]).is_ok());
-        let reason = preflight(&[app]).unwrap_err().to_string();
+        let reason = installed
+            .preflight(&bundle, &profile.team, ExtensionMode::Separate)
+            .unwrap_err()
+            .to_string();
         assert!(reason.contains("无法核对已安装扩展"), "{reason}");
     }
 }

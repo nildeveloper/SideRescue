@@ -1,5 +1,5 @@
 //! Classic Lockdown transport for the local VPN peer. No RSD or remote pairing.
-use crate::{Result, profiles};
+use crate::{Result, ipa::PackedIpa, profiles};
 use idevice::{
     Idevice, IdeviceError,
     afc::{AfcClient, errors::AfcError, opcode::AfcFopenMode},
@@ -630,28 +630,30 @@ impl Session {
         .await?;
         Ok(())
     }
-    pub async fn install_bundle(
+    pub async fn install_ipa(
         &mut self,
-        bundle: &Path,
+        archive: &PackedIpa,
         expected_id: &str,
         nonce: &str,
         on_request: impl FnOnce(),
         mut progress: impl FnMut(String),
     ) -> Result<(Vec<App>, bool)> {
-        progress("正在扫描签名包…".into());
-        let local = bundle.to_owned();
-        let (entries, total_bytes) =
-            tokio::task::spawn_blocking(move || bundle_entries(&local)).await??;
-        let upload_progress = |bytes: u64, entries_done: usize| {
+        let metadata = tokio::fs::symlink_metadata(&archive.path).await?;
+        if !metadata.is_file() || metadata.len() != archive.size {
+            return Err("签好的 IPA 已变化，请重新签名".into());
+        }
+        let mut input = tokio::fs::File::open(&archive.path).await?;
+        let upload_progress = |bytes: u64| {
             format!(
-                "上传到设备 {:.1} / {:.1} MiB，{entries_done}/{} 项…",
+                "上传 IPA 到设备 {:.1} / {:.1} MiB…",
                 bytes as f64 / (1024.0 * 1024.0),
-                total_bytes as f64 / (1024.0 * 1024.0),
-                entries.len(),
+                archive.size as f64 / (1024.0 * 1024.0),
             )
         };
-        progress(upload_progress(0, 0));
+        progress(upload_progress(0));
         let remote = staging_path(nonce)?;
+        // Existing recovery records still identify this owned staging directory.
+        let package_path = format!("{remote}/signed.ipa");
         let socket = self.service("com.apple.afc").await?;
         let mut afc = AfcClient::new(Idevice::new(socket, "SideRescue"));
         let _ = bounded("PublicStaging", afc.mk_dir("/PublicStaging")).await;
@@ -662,42 +664,39 @@ impl Session {
             .guard(async {
                 // This is the maximum payload idevice sends in one acknowledged AFC Write.
                 let mut buffer = vec![0; AFC_WRITE_CHUNK];
-                let mut uploaded = 0;
+                let mut remaining = archive.size;
                 let mut last_report = 0;
-                for (i, entry) in entries.iter().enumerate() {
-                    let path = format!("{remote}/{}", entry.relative);
-                    if let Some(len) = entry.size {
-                        let mut input = tokio::fs::File::open(bundle.join(&entry.relative)).await?;
-                        let mut f =
-                            bounded("AFC open", afc.open(path.clone(), AfcFopenMode::WrOnly))
-                                .await?;
-                        let mut remaining = len;
-                        while remaining > 0 {
-                            let bytes = remaining.min(AFC_WRITE_CHUNK as u64);
-                            let chunk = &mut buffer[..bytes as usize];
-                            input.read_exact(chunk).await?;
-                            bounded("AFC write", f.write_entire(chunk)).await?;
-                            remaining -= bytes;
-                            uploaded += bytes;
-                            if uploaded - last_report >= UPLOAD_REPORT_BYTES {
-                                progress(upload_progress(uploaded, i));
-                                last_report = uploaded;
-                            }
-                        }
-                        bounded("AFC close", f.close()).await?;
-                        if input.read(&mut buffer[..1]).await? != 0 {
-                            return Err("signed file changed during upload".into());
-                        }
-                        if bounded("AFC stat", afc.get_file_info(path)).await?.size as u64 != len {
-                            return Err("uploaded file length mismatch".into());
-                        }
-                    } else {
-                        bounded("mkdir", afc.mk_dir(path)).await?;
-                    }
-                    if (i + 1) % 64 == 0 || i + 1 == entries.len() {
-                        progress(upload_progress(uploaded, i + 1));
+                let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+                let mut file = bounded(
+                    "AFC open",
+                    afc.open(package_path.clone(), AfcFopenMode::WrOnly),
+                )
+                .await?;
+                while remaining > 0 {
+                    let bytes = remaining.min(AFC_WRITE_CHUNK as u64);
+                    let chunk = &mut buffer[..bytes as usize];
+                    input.read_exact(chunk).await?;
+                    digest.update(chunk);
+                    bounded("AFC write", file.write_entire(chunk)).await?;
+                    remaining -= bytes;
+                    let uploaded = archive.size - remaining;
+                    if uploaded - last_report >= UPLOAD_REPORT_BYTES || remaining == 0 {
+                        progress(upload_progress(uploaded));
                         last_report = uploaded;
                     }
+                }
+                bounded("AFC close", file.close()).await?;
+                if input.read(&mut buffer[..1]).await? != 0
+                    || digest.finish().as_ref() != archive.digest.as_ref()
+                {
+                    return Err("上传的 IPA 与签名产物不一致，请重新签名".into());
+                }
+                if bounded("AFC stat", afc.get_file_info(package_path.clone()))
+                    .await?
+                    .size as u64
+                    != archive.size
+                {
+                    return Err("uploaded file length mismatch".into());
                 }
                 Ok(())
             })
@@ -705,7 +704,7 @@ impl Session {
         progress("上传完成，正在连接安装服务…".into());
         let mut proxy = self.service("com.apple.mobile.installation_proxy").await?;
         progress("请求安装，期间请勿退出".into());
-        let mut req = dict(&[("Command", "Install"), ("PackagePath", &remote)]);
+        let mut req = dict(&[("Command", "Install"), ("PackagePath", &package_path)]);
         req.insert(
             "ClientOptions".into(),
             Value::Dictionary(dict(&[("PackageType", "Developer")])),
@@ -782,56 +781,6 @@ fn status_zero(d: &Dictionary) -> Result<()> {
         Err("misagent did not return Status=0".into())
     }
 }
-struct BundleEntry {
-    relative: String,
-    size: Option<u64>,
-}
-fn bundle_entries(root: &Path) -> Result<(Vec<BundleEntry>, u64)> {
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        entries: &mut Vec<BundleEntry>,
-        total: &mut u64,
-    ) -> Result<()> {
-        for item in std::fs::read_dir(dir)? {
-            let item = item?;
-            let path = item.path();
-            let ty = item.file_type()?;
-            if !ty.is_dir() && !ty.is_file() {
-                return Err("symbolic links or special files are not supported".into());
-            }
-            let relative = path
-                .strip_prefix(root)?
-                .to_str()
-                .ok_or("non-UTF8 file name")?
-                .to_owned();
-            if entries.len() >= 20000 {
-                return Err("too many bundle entries".into());
-            }
-            let size = if ty.is_file() {
-                let size = item.metadata()?.len();
-                *total = total.checked_add(size).ok_or("size overflow")?;
-                if *total > 512 * 1024 * 1024 {
-                    return Err("bundle exceeds 512 MiB".into());
-                }
-                Some(size)
-            } else {
-                None
-            };
-            entries.push(BundleEntry { relative, size });
-            if ty.is_dir() {
-                walk(root, &path, entries, total)?;
-            }
-        }
-        Ok(())
-    }
-    let mut entries = Vec::new();
-    let mut total = 0;
-    walk(root, root, &mut entries, &mut total)?;
-    entries.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Ok((entries, total))
-}
-
 pub async fn inspect(path: PathBuf, command: &str) -> Result<()> {
     let mut session = Session::open(&path).await?;
     println!(

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use apple_codesign_quick::{
-    BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner, sign_bundle,
+    BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner, bundle::ResourceHashes,
+    sign_bundle,
 };
 
 use rootcause::prelude::*;
@@ -24,6 +25,7 @@ pub async fn sign<F, Fut>(
     special: &Option<SpecialApp>,
     team: &DeveloperTeam,
     progress_callback: Option<F>,
+    resource_hashes: Option<&ResourceHashes>,
 ) -> Result<(), Report>
 where
     F: Fn(f32) -> Fut,
@@ -63,6 +65,7 @@ where
         entitlements::for_signing(profile.entitlements(), shared_keychain.as_deref())
             .map_err(|error| report!(error))?;
     let mut settings = BundleSigningSettings::new(&team.team_id, entitlements, Some(&signer));
+    settings.resource_hashes = resource_hashes;
     settings.embedded_mobileprovision = Some(main_provisioning_profile.encoded_profile.as_ref());
 
     settings.embedded_mobileprovisions_by_bundle_id = all_profiles

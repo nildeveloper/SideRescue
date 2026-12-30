@@ -20,7 +20,7 @@ for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "Cargo.toml",
     target = dest / name
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(name, target)
-for name in ("src", "web", "scripts", "licenses", "vendor/isideload"):
+for name in ("src", "web", "scripts", "licenses", "vendor/isideload", "vendor/apple-codesign-quick"):
     shutil.copytree(name, dest / name, ignore=shutil.ignore_patterns(
         ".DS_Store", ".git", "target", "__pycache__", "*.swp", "*.tmp"))
 PY

@@ -287,6 +287,7 @@ function ipaTarget(s){return s.ipa&&s.selected_team?s.ipa.bundle_id+'.'+s.select
 async function confirmInstall(signed,retry=false){
  const message=signed.bundle_id+'\n'+
   (retry?'请确认 iPhone 上的上次安装已经结束。将清理设备暂存并使用当前签名包重试。\n':'')+
+  `上传签好的 IPA（${fileSize(signed.archive_size)}）。\n`+
   '如果应用已存在，将尝试兼容的覆盖安装。'+
   (signed.extension_mode==='remove'?'\n本次安装包已省略扩展，相关功能会随替换移除。':'');
  if(await confirmAction(retry?'重试安装应用':'安装应用',message,retry?'清理并重试':'安装')){
@@ -407,7 +408,7 @@ function render(s){
  el('extension-mode-shared').disabled=!s.shared_profile?.available;
  if(!s.shared_profile?.available&&el('extension-mode').value==='shared')el('extension-mode').value='separate';
  setText('shared-profile-status',s.shared_profile?.message||'检查当前团队的通配描述文件是否授权此 IPA。');
- show('signed',!!s.signed);changed('signed',s.signed,()=>{const l=el('signed-info');l.replaceChildren();if(s.signed){l.append(row(s.signed.bundle_id,'签名描述文件 '+s.signed.profiles.length));for(const p of s.signed.profiles)l.append(row(p.bundle_id,'有效期',date(p.expiration)));}});
+ show('signed',!!s.signed);changed('signed',s.signed,()=>{const l=el('signed-info');l.replaceChildren();if(s.signed){l.append(row(s.signed.bundle_id,'签名描述文件 '+s.signed.profiles.length));l.append(row('IPA 安装包',fileSize(s.signed.archive_size)));for(const p of s.signed.profiles)l.append(row(p.bundle_id,'有效期',date(p.expiration)));}});
  show('install-hint',installPending(s));
  setText('install-hint',s.inventory_complete?'可在上方清理暂存并重试安装。':'请先在上方读回设备清单，核对这款 App 的安装结果。');
  setText('install',s.task_kind==='install'&&s.error?'重试安装':'确认安装到设备');
@@ -645,7 +646,7 @@ el('sign').onclick=async()=>{
   remove:'从签名暂存包移除扩展，仅签主 App。对应扩展功能会缺失。'
  };
  const registration=extension_mode==='shared'?'':'允许向 Apple 注册设备、App IDs、App Group 和申请开发证书。';
- const message=id+'\n'+(state?.ipa?.extensions?extensionNote[extension_mode]+'\n':'')+registration+'签名开始后会清理导入的 IPA 副本。'+
+ const message=id+'\n'+(state?.ipa?.extensions?extensionNote[extension_mode]+'\n':'')+registration+'签名结束后会清理导入副本和暂存文件。'+
   (embed_private_key?'\n此 App 将获得一份含签名私钥的加密 P12。仅在信任 IPA 来源时继续。':'');
  if(await confirmAction(embed_private_key?'嵌入私钥并签名':'签名 IPA',message,embed_private_key?'确认嵌入并签名':'开始签名')){
   el('embed-private-key').checked=false;

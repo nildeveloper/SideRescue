@@ -1,7 +1,8 @@
 //! Shared signing with a development profile downloaded from the current Apple team.
 use crate::{Result, device::App, ipa, macho_entitlements, profiles, storage::Workspace};
 use apple_codesign_quick::{
-    BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner, sign_bundle,
+    BundleSigningSettings, ProvisioningProfile, RustCryptoCmsSigner, bundle::ResourceHashes,
+    sign_bundle,
 };
 use isideload::{
     sideload::{
@@ -60,27 +61,15 @@ pub struct Requirements {
 
 impl Requirements {
     pub fn inspect(path: &Path, expected_id: &str) -> Result<Self> {
-        ipa::validate_signing_paths(path)?;
-        let mut app =
-            Application::new(path.to_owned()).map_err(|_| "无法读取主 App 和扩展的签名信息")?;
+        let mut app = ipa::signing_application(path, ipa::ExtensionMode::Shared)?;
         if app.get_special_app().is_some() {
             return Err("此自签工具依赖专用签名配置，请使用各自注册".into());
         }
         let extensions = app.bundle.app_extensions();
-        let supported_paths: BTreeSet<_> = std::iter::once(path.to_owned())
-            .chain(extensions.iter().map(|bundle| bundle.bundle_dir.clone()))
-            .collect();
-        if extensions
-            .iter()
-            .any(|bundle| bundle.bundle_dir.parent() != Some(path.join("PlugIns").as_path()))
-            || supported_paths != ipa::bundle_paths(path)?.into_iter().collect()
-        {
-            return Err("此 IPA 含有当前签名器无法共用描述文件的嵌套目标".into());
-        }
         let original_main = app.main_bundle_id().map_err(|_| "主 App 缺少 Bundle ID")?;
         let mut targets = BTreeMap::new();
         for bundle in std::iter::once(&app.bundle).chain(extensions) {
-            let original_id = ipa::bundle_info(&bundle.bundle_dir)?.bundle_id;
+            let original_id = ipa::bundle_identifier(&bundle.app_info)?;
             let suffix = original_id
                 .strip_prefix(&original_main)
                 .ok_or("扩展的 Bundle ID 与主 App 不匹配")?;
@@ -95,7 +84,7 @@ impl Requirements {
                     .insert(
                         id,
                         Target {
-                            original_id,
+                            original_id: original_id.to_owned(),
                             entitlements,
                         },
                     )
@@ -264,7 +253,11 @@ pub fn certificate_chain(
 }
 
 impl Ready {
-    pub fn sign(mut self, identity: CertificateIdentity) -> Result<(PathBuf, String, Proof)> {
+    pub fn sign(
+        mut self,
+        identity: CertificateIdentity,
+        resource_hashes: &ResourceHashes,
+    ) -> Result<(PathBuf, String, Proof)> {
         if self.expiration <= SystemTime::now() {
             return Err("通配描述文件已过期，请重新检查".into());
         }
@@ -296,6 +289,7 @@ impl Ready {
             .map(|id| (id.clone(), self.raw.as_slice()))
             .collect();
         settings.entitlements_by_bundle_id = self.proof.entitlements.clone();
+        settings.resource_hashes = Some(resource_hashes);
         sign_bundle(&app.bundle.bundle_dir, &settings)?;
         Ok((app.bundle.bundle_dir.clone(), self.certificate, self.proof))
     }
@@ -346,22 +340,18 @@ impl Proof {
         ws: &Workspace,
         team: &str,
         udid: &str,
-        bundle_id: &str,
-        installed: &[App],
+        app: &App,
         old_profiles: &[Vec<u8>],
     ) -> Result<()> {
-        let Some(app) = installed.iter().find(|app| app.id == bundle_id) else {
-            return Ok(());
-        };
         let (installed_identifier, installed_groups) = ipa::installed_access(app)?;
         let expected = self
             .entitlements
-            .get(bundle_id)
+            .get(&app.id)
             .ok_or("通配签名缺少主 App 的签名权限")?;
         let identifier = expected.get(APP_IDENTIFIER).and_then(Value::as_string);
         let bytes = ws
             .account_storage("shared-signatures")?
-            .retrieve_data(&receipt_key(udid, bundle_id))
+            .retrieve_data(&receipt_key(udid, &app.id))
             .map_err(|_| "无法读取原有通配签名记录")?
             .ok_or("现有 App 缺少可核对的通配签名记录，无法安全覆盖安装")?;
         let receipt: Receipt = serde_json::from_slice(&bytes)?;
@@ -559,9 +549,8 @@ pub(crate) mod tests {
             application_identifier: Some(format!("TEAM.{id}")),
             access_groups: Some(DataAccessGroups::read(&claims).unwrap()),
         };
-        let verify = |app| {
-            proof.check_overwrite(&ws, "TEAM", "UDID", id, &[app], std::slice::from_ref(&raw))
-        };
+        let verify =
+            |app| proof.check_overwrite(&ws, "TEAM", "UDID", &app, std::slice::from_ref(&raw));
         assert!(verify(app.clone()).is_err());
         proof.save_receipt(&ws, "TEAM", "UDID", id).unwrap();
         assert!(verify(app.clone()).is_ok());

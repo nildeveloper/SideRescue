@@ -153,7 +153,7 @@ test('installation retry requires readback, a matching signed package, and confi
     state = {
       inventory_complete: false,
       selected_team: 'TEAM',
-      signed: { id: 'signed-package', bundle_id: 'example.app.TEAM' },
+      signed: { id: 'signed-package', bundle_id: 'example.app.TEAM', archive_size: 3 * 1024 * 1024 },
       pending_installs: [{ bundle_id: 'example.app.TEAM', version: null }, { bundle_id: 'other.app.TEAM', version: '1.0' }],
     };
     const list = el('pending-install-list');
@@ -171,12 +171,17 @@ test('installation retry requires readback, a matching signed package, and confi
 
     let accepted = false;
     const requests = [];
-    confirmAction = async () => accepted;
+    const confirmations = [];
+    confirmAction = async (_title, message) => {
+      confirmations.push(message);
+      return accepted;
+    };
     act = async payload => requests.push(payload);
     await retry.onclick();
     assert.equal(requests.length, 0);
     accepted = true;
     await retry.onclick();
+    assert.ok(confirmations[1].includes('上传签好的 IPA（3.00 MiB）'));
     assert.deepEqual(requests, [{ action: 'install', id: 'signed-package', confirm: true, retry: true }]);
 
     state.signed = null;

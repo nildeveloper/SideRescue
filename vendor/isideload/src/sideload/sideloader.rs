@@ -18,6 +18,7 @@ use crate::{
     },
 };
 
+use apple_codesign_quick::bundle::ResourceHashes;
 use std::path::PathBuf;
 
 #[cfg(feature = "install")]
@@ -35,6 +36,7 @@ pub struct SignOptions<'a> {
     pub device_udid: Option<&'a str>,
     pub certificate_identity: Option<CertificateIdentity>,
     pub embed_private_key: bool,
+    pub resource_hashes: Option<&'a ResourceHashes>,
 }
 
 pub struct Sideloader<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> {
@@ -260,6 +262,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             &special,
             &team,
             progress_callback,
+            options.resource_hashes,
         )
         .await
         .context("Failed to sign app")?;

@@ -41,6 +41,8 @@ pairing*.plist
 # Required public Apple trust anchors (not private keys)
 !/vendor/isideload/src/assets/apple_root.cer
 !/vendor/isideload/src/assets/AppleWWDRCAG3.cer
+!/vendor/apple-codesign-quick/assets/AppleIncRootCertificate.cer
+!/vendor/apple-codesign-quick/assets/AppleWWDRCAG3.cer
 
 # IDE / OS / diagnostics
 .idea/

@@ -7,6 +7,7 @@ use crate::{
     storage::{Storage, Workspace},
     wildcard,
 };
+use apple_codesign_quick::bundle::ResourceHashes;
 use isideload::{
     SideloadError,
     anisette::remote_v3::{DEFAULT_ANISETTE_V3_URL, RemoteV3AnisetteProvider},
@@ -18,7 +19,6 @@ use isideload::{
         DevicesApi, TeamsApi,
     },
     sideload::{
-        application::Application,
         builder::{
             ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior, SideloaderBuilder,
         },
@@ -868,15 +868,8 @@ impl Account {
                 "export password must be at least 8 characters and at most 1024 bytes".into(),
             );
         }
-        let local_slot = self.key_slot();
-        let identity = match pinned_signing_key(storage, &local_slot)? {
-            Some((fp, key)) => self.matching_identity(key, Some(&fp)).await?,
-            None => {
-                let key = load_signing_key(storage, &local_slot)?;
-                self.matching_identity(key, None).await?
-            }
-        };
-        identity
+        self.existing_signing_identity(storage)
+            .await?
             .as_p12(password)
             .await
             .map_err(|_| "P12 export failed".into())
@@ -889,16 +882,13 @@ impl Account {
         device: &crate::device::DeviceInfo,
         embed_private_key: bool,
         extension_mode: ExtensionMode,
+        resource_hashes: &ResourceHashes,
         progress: impl Fn(&str),
     ) -> Result<(std::path::PathBuf, String)> {
         use isideload::util::callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox};
         let team = self.team()?;
         progress("解析 App 和扩展");
-        ipa::validate_signing_paths(&bundle)?;
-        let app = Application::new(bundle).map_err(|e| safe_error("解析 App 和扩展", e))?;
-        if extension_mode == ExtensionMode::Remove && !app.bundle.app_extensions().is_empty() {
-            return Err("IPA 含有当前无法安全移除的扩展，不能按仅主 App 签名".into());
-        }
+        let app = ipa::signing_application(&bundle, extension_mode)?;
         if embed_private_key
             && !app
                 .get_special_app()
@@ -954,6 +944,7 @@ impl Account {
                     device_udid: Some(&device.udid),
                     certificate_identity,
                     embed_private_key,
+                    resource_hashes: Some(resource_hashes),
                     ..Default::default()
                 },
             )

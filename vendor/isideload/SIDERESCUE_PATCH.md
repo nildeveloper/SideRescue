@@ -5,3 +5,5 @@ Source: crates.io `isideload 0.6.0`, upstream git `a0742ec2dd9c705123a5bd9a0760a
 SideRescue adds a `DeveloperSession::session_parts` accessor for the local Xcode-scoped session cache. Keep the returned credentials in private storage and out of logs and frontend responses.
 
 The native Anisette client bounds HTTP requests and WebSocket provisioning, and treats end of stream as an error. The local `SignOptions` lets the caller pass a validated certificate identity and explicitly opt in to embedding its private key for compatible apps. `sign_app` returns the certificate it used so SideRescue can verify each embedded profile. Reapply these patches and run the SideRescue tests when updating the vendored crate. Roll back the signing changes together with the SideRescue callers of the local signing API.
+
+`SignOptions::resource_hashes` forwards digests for read-only IPA resources to the vendored bundle signer.

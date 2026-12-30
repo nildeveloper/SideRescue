@@ -3,12 +3,12 @@ use crate::{
     Result,
     account::{Account, PortalView, Team, TwoFactorView},
     device::{self, App, DeviceInfo, Session},
-    ipa::{self, ExtensionMode, IpaInfo},
+    ipa::{self, ExtensionMode, InstalledApp, IpaInfo},
     managed::{self, ManagedApp},
     profiles::{self, Profile},
     recovery::{CHECK_PENDING_REFRESH, PendingInstalls, PendingRefresh, RefreshReadback},
     session_cache,
-    storage::{self, Scratch, Workspace},
+    storage::{self, Scratch, Storage, Workspace},
     wildcard,
 };
 use isideload::auth::apple_account::TwoFactorCallbackResponse;
@@ -42,6 +42,7 @@ pub struct SignedView {
     pub bundle_id: String,
     pub profiles: Vec<Profile>,
     pub extension_mode: ExtensionMode,
+    pub archive_size: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -411,31 +412,51 @@ impl EngineHandle {
             .map_err(|_| "自动登录任务已经结束".into())
     }
 }
-struct StagedIpa {
-    _scratch: Scratch,
-    path: PathBuf,
-}
-enum IpaSource {
-    Archive {
-        archive: ipa::Archive,
-        _scratch: Scratch,
-    },
-    Extracted(StagedIpa),
-}
 struct ImportedIpa {
-    source: IpaSource,
+    archive: ipa::Archive,
+    _scratch: Scratch,
+    staged: Option<Scratch>,
     info: IpaInfo,
+}
+
+impl ImportedIpa {
+    fn signing_id(&self, team: &str) -> Result<String> {
+        let suffix = format!(".{team}");
+        if self.info.bundle_id.ends_with(&suffix) {
+            return Err("请导入尚未追加团队后缀的原始 IPA".into());
+        }
+        Ok(format!("{}{suffix}", self.info.bundle_id))
+    }
+
+    fn stage(&mut self, root: &Path, state: &Mutex<View>) -> Result<PathBuf> {
+        if let Some(staged) = &self.staged {
+            return Ok(self.archive.bundle_path(&staged.0));
+        }
+        let scratch = Scratch::new(root)?;
+        lock(state).message = "正在准备 IPA 签名文件…".into();
+        let path = self
+            .archive
+            .stage(&scratch.0, |bytes| {
+                lock(state).message =
+                    format!("正在准备签名文件，已读 {} MiB…", bytes / (1024 * 1024));
+            })
+            .map_err(|error| format!("准备 IPA 签名文件失败。{error}"))?;
+        if ipa::bundle_info(&path)?.bundle_id != self.info.bundle_id {
+            return Err("暂存 App 的 Bundle ID 与导入时不一致，请重新导入 IPA".into());
+        }
+        self.staged = Some(scratch);
+        Ok(path)
+    }
 }
 const SIGNED_INSTALL_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 struct Signed {
     view: SignedView,
     _scratch: Scratch,
-    path: PathBuf,
+    package: ipa::PackedIpa,
+    verified: ipa::VerifiedIpa,
     team: String,
     udid: String,
-    certificate_fingerprint: String,
-    shared: Option<wildcard::Proof>,
     expires_at: Instant,
 }
 #[derive(Default)]
@@ -651,6 +672,10 @@ impl Engine {
             .as_mut()
             .ok_or_else(|| "sign in with Apple ID first".into())
     }
+    fn signing_storage(&self) -> Result<Storage> {
+        let account = self.account.as_ref().ok_or("sign in with Apple ID first")?;
+        self.ws.account_storage(&account.signing_namespace()?)
+    }
     fn invalidate(&mut self) {
         *lock(&self.export) = None;
         self.signed = None;
@@ -684,10 +709,9 @@ impl Engine {
                 self.message("正在检查 IPA 结构及应用信息…");
                 let (archive, info) = ipa::inspect(&path)?;
                 self.ipa = Some(ImportedIpa {
-                    source: IpaSource::Archive {
-                        archive,
-                        _scratch: scratch,
-                    },
+                    archive,
+                    _scratch: scratch,
+                    staged: None,
                     info: info.clone(),
                 });
                 self.shared_profile = None;
@@ -744,8 +768,7 @@ impl Engine {
                     if !confirm {
                         return Err("certificate import needs confirmation".into());
                     }
-                    let ns = self.account()?.signing_namespace()?;
-                    let storage = self.ws.account_storage(&ns)?;
+                    let storage = self.signing_storage()?;
                     let data = Zeroizing::new(
                         std::fs::read(&self.ws.p12).map_err(|_| "upload P12 first")?,
                     );
@@ -764,8 +787,7 @@ impl Engine {
                     .into();
                 }
                 Action::RestoreSigningIdentity => {
-                    let ns = self.account()?.signing_namespace()?;
-                    let storage = self.ws.account_storage(&ns)?;
+                    let storage = self.signing_storage()?;
                     if Account::restore_signing_identity(&storage)? {
                         self.invalidate();
                         self.message("已切回原签名身份");
@@ -780,8 +802,7 @@ impl Engine {
                     }
                     *lock(&self.export) = None;
                     lock(&self.state).p12_export_id = None;
-                    let ns = self.account()?.signing_namespace()?;
-                    let storage = self.ws.account_storage(&ns)?;
+                    let storage = self.signing_storage()?;
                     let bytes = self.account()?.export_p12(&storage, &password).await?;
                     let id = storage::random_id()?;
                     *lock(&self.export) = Some(Exported {
@@ -1183,29 +1204,6 @@ impl Engine {
             inventory_complete,
         })
     }
-    fn extract_ipa(
-        root: &Path,
-        state: &Mutex<View>,
-        archive: &mut ipa::Archive,
-        original_id: &str,
-    ) -> Result<StagedIpa> {
-        let scratch = Scratch::new(root)?;
-        lock(state).message = "正在解包 IPA…".into();
-        let path = archive
-            .extract(&scratch.0, |bytes| {
-                lock(state).message =
-                    format!("正在解包 IPA，已解出 {} MiB…", bytes / (1024 * 1024));
-            })
-            .map_err(|error| format!("解包 IPA 失败：{error}"))?;
-        if ipa::bundle_info(&path)?.bundle_id != original_id {
-            return Err("解包后的 Bundle ID 与导入时不一致，请重新导入 IPA".into());
-        }
-        Ok(StagedIpa {
-            _scratch: scratch,
-            path,
-        })
-    }
-
     async fn check_shared_profile(&mut self) {
         self.shared_profile = None;
         lock(&self.state).shared_profile = None;
@@ -1234,10 +1232,7 @@ impl Engine {
         if input.info.extensions == 0 {
             return Err("该 IPA 没有需要共用 App ID 的扩展".into());
         }
-        if input.info.bundle_id.ends_with(&format!(".{team}")) {
-            return Err("请导入尚未追加团队后缀的原始 IPA".into());
-        }
-        let expected = format!("{}.{}", input.info.bundle_id, team);
+        let expected = input.signing_id(&team)?;
         self.message("正在查询当前团队的通配 App ID…");
         let candidates = self.account()?.wildcard_app_ids(&expected).await?;
         if candidates.is_empty() {
@@ -1246,43 +1241,21 @@ impl Engine {
         self.message("正在核对设备身份…");
         let mut device = Session::open(&self.ws.pairing).await?;
         let udid = device.info.udid.clone();
-        let installed = device.apps().await?;
-        let old_profiles = if installed.iter().any(|app| app.id == expected) {
-            device.raw_profiles().await?
-        } else {
-            Vec::new()
-        };
+        let installed = InstalledApp::read(&mut device, &expected).await?;
         device.finish().await?;
         let input = self.ipa.as_mut().ok_or("请先导入 IPA")?;
-        if let IpaSource::Archive { archive, .. } = &mut input.source {
-            let extracted =
-                Self::extract_ipa(&self.ws.root, &self.state, archive, &input.info.bundle_id)?;
-            input.source = IpaSource::Extracted(extracted);
-        }
-        let Some(ImportedIpa {
-            source: IpaSource::Extracted(staged),
-            ..
-        }) = &self.ipa
-        else {
-            return Err("无法读取解包后的 IPA".into());
-        };
-        self.message("正在核对主 App 和扩展的签名权限…");
-        let requirements = wildcard::Requirements::inspect(&staged.path, &expected)?;
-        let namespace = self.account()?.signing_namespace()?;
-        let storage = self.ws.account_storage(&namespace)?;
+        let staged = input.stage(&self.ws.root, &self.state)?;
+        lock(&self.state).message = "正在核对主 App 和扩展的签名权限…".into();
+        let requirements = wildcard::Requirements::inspect(&staged, &expected)?;
+        let storage = self.signing_storage()?;
         self.message("正在核对 Apple 通配描述文件和开发证书…");
         let ready = self
             .account()?
             .shared_profile(&storage, candidates, requirements, udid)
             .await?;
-        ready.proof.check_overwrite(
-            &self.ws,
-            &team,
-            &ready.udid,
-            &expected,
-            &installed,
-            &old_profiles,
-        )?;
+        if let Some(installed) = installed {
+            installed.check_shared(&ready.proof, &self.ws, &team, &ready.udid)?;
+        }
         Ok(ready)
     }
 
@@ -1298,13 +1271,7 @@ impl Engine {
         }
         let team = self.account()?.team()?.team_id;
         let input = self.ipa.as_ref().ok_or("请先导入 IPA")?;
-        if input.info.bundle_id.ends_with(&format!(".{team}")) {
-            return Err(
-                "input IPA appears already suffixed; use original IPA to avoid duplicate Bundle ID"
-                    .into(),
-            );
-        }
-        if expected_id != format!("{}.{}", input.info.bundle_id, team) {
+        if expected_id != input.signing_id(&team)? {
             return Err("confirmed target bundle identifier mismatch".into());
         }
         if extension_mode == ExtensionMode::Shared {
@@ -1329,7 +1296,7 @@ impl Engine {
             .shared_profile
             .take()
             .filter(|_| extension_mode == ExtensionMode::Shared);
-        let input = self.ipa.take().ok_or("请先导入 IPA")?;
+        let mut input = self.ipa.take().ok_or("请先导入 IPA")?;
         self.signed = None;
         {
             let mut state = lock(&self.state);
@@ -1343,65 +1310,49 @@ impl Engine {
         if shared.as_ref().is_some_and(|ready| ready.udid != info.udid) {
             return Err("设备已变化，请在当前设备重新检查通配描述文件".into());
         }
-        let apps = d.apps().await?;
-        let old_raw = if apps.iter().any(|app| app.id == expected_id) {
-            self.message("正在核对现有 App 的描述文件…");
-            d.raw_profiles().await?
-        } else {
-            Vec::new()
-        };
+        let installed = InstalledApp::read(&mut d, &expected_id).await?;
         d.finish().await?;
-        let (old, failed) = profiles::parse_all(&old_raw);
-        if failed != 0 {
-            return Err("unparsed old profiles; cannot safely overwrite".into());
-        }
-        let staged = match input.source {
-            IpaSource::Archive {
-                mut archive,
-                _scratch,
-            } => Self::extract_ipa(
-                &self.ws.root,
-                &self.state,
-                &mut archive,
-                &input.info.bundle_id,
-            )?,
-            IpaSource::Extracted(staged) => staged,
-        };
+        let staged = input.stage(&self.ws.root, &self.state)?;
         if extension_mode == ExtensionMode::Remove {
             self.message("正在从签名暂存包移除扩展…");
-            ipa::remove_extensions(&staged.path)?;
-            if ipa::bundle_paths(&staged.path)?.len() != 1 {
+            ipa::remove_extensions(&staged)?;
+            if ipa::bundle_paths(&staged)?.len() != 1 {
                 return Err("IPA 含有其他独立签名的子 App，无法只签主 App".into());
             }
         }
-        if shared.is_none() {
-            ipa::preflight_overwrite(
-                &staged.path,
-                &expected_id,
-                &team,
-                &old,
-                &apps,
-                extension_mode,
-            )?;
+        if shared.is_none()
+            && let Some(installed) = &installed
+        {
+            installed.preflight(&staged, &team, extension_mode)?;
         }
-        let namespace = self.account()?.signing_namespace()?;
-        let storage = self.ws.account_storage(&namespace)?;
+        self.message("正在计算 IPA 资源哈希…");
+        let resource_hashes = input
+            .archive
+            .hash_resources(&staged, |bytes| {
+                self.message(format!(
+                    "正在核对 IPA 资源，已读 {} MiB…",
+                    bytes / (1024 * 1024)
+                ));
+            })
+            .map_err(|error| format!("读取 IPA 资源失败。{error}"))?;
+        let storage = self.signing_storage()?;
         let view = self.state.clone();
         let (path, certificate_fingerprint, shared) = if let Some(ready) = shared {
             self.message("正在重新核对共用签名的开发证书…");
             let identity = self.account()?.existing_signing_identity(&storage).await?;
             self.message("正在使用已授权的通配描述文件签名…");
-            let (path, certificate, proof) = ready.sign(identity)?;
+            let (path, certificate, proof) = ready.sign(identity, &resource_hashes)?;
             (path, certificate, Some(proof))
         } else {
             let (path, certificate) = self
                 .account()?
                 .sign(
                     storage,
-                    staged.path,
+                    staged,
                     &info,
                     embed_private_key,
                     extension_mode,
+                    &resource_hashes,
                     move |phase| lock(&view).message = format!("正在{phase}…"),
                 )
                 .await?;
@@ -1414,27 +1365,33 @@ impl Engine {
             &info.udid,
             &expected_id,
             &certificate_fingerprint,
-            shared.as_ref(),
+            shared,
         )?;
-        if let Some(proof) = &shared {
-            proof.check_overwrite(&self.ws, &team, &info.udid, &expected_id, &apps, &old_raw)?;
-        } else {
-            ipa::check_overwrite(&expected_id, &signed, &old, &apps, extension_mode)?;
+        if let Some(installed) = installed {
+            signed.check_overwrite(&installed, &self.ws, &info.udid, extension_mode)?;
         }
+        self.message("正在生成 IPA 安装包…");
+        let scratch = Scratch::new(&self.ws.root)?;
+        let package = input
+            .archive
+            .pack_signed(&path, &resource_hashes, scratch.0.join("signed.ipa"))
+            .map_err(|error| format!("生成 IPA 安装包失败。{error}"))?;
+        // The verified archive is all that installation and retry need to keep.
+        drop(input);
         let view = SignedView {
             id: storage::random_id()?,
             bundle_id: expected_id,
-            profiles: signed.profiles,
+            profiles: signed.profiles.clone(),
             extension_mode,
+            archive_size: package.size,
         };
         self.signed = Some(Signed {
             view: view.clone(),
-            _scratch: staged._scratch,
-            path,
+            _scratch: scratch,
+            package,
+            verified: signed,
             team,
             udid: info.udid,
-            certificate_fingerprint,
-            shared,
             expires_at: Instant::now() + SIGNED_INSTALL_WINDOW,
         });
         let mut s = lock(&self.state);
@@ -1477,37 +1434,25 @@ impl Engine {
             return Err("签名团队已变化，请重新签名".into());
         }
         self.message("正在核对签名产物…");
-        let verified = ipa::verify_signed(
-            &signed.path,
-            &signed.team,
-            &signed.udid,
-            &signed.view.bundle_id,
-            &signed.certificate_fingerprint,
-            signed.shared.as_ref(),
-        )?;
+        let now = SystemTime::now();
+        if signed
+            .verified
+            .profiles
+            .iter()
+            .any(|profile| profile.date <= now)
+        {
+            return Err("签名产物的描述文件已过期，请重新签名".into());
+        }
         self.message("正在连接设备并核对已安装的 App…");
         let mut d = Session::open(&self.ws.pairing).await?;
         if d.info.udid != signed.udid {
             return Err("device changed; install refused".into());
         }
-        let apps = d.apps().await?;
-        let old_raw = if apps.iter().any(|app| app.id == bundle_id) {
-            d.raw_profiles().await?
-        } else {
-            Vec::new()
-        };
-        let (old, failed) = profiles::parse_all(&old_raw);
-        if failed != 0 {
-            return Err("unparsed old profiles; cannot safely overwrite".into());
-        }
-        if let Some(proof) = &signed.shared {
-            proof.check_overwrite(&self.ws, &signed.team, &udid, &bundle_id, &apps, &old_raw)?;
-        } else {
-            ipa::check_overwrite(
-                &signed.view.bundle_id,
-                &verified,
-                &old,
-                &apps,
+        if let Some(installed) = InstalledApp::read(&mut d, &bundle_id).await? {
+            signed.verified.check_overwrite(
+                &installed,
+                &self.ws,
+                &udid,
                 signed.view.extension_mode,
             )?;
         }
@@ -1521,8 +1466,8 @@ impl Engine {
         pending.save(&self.ws, &udid)?;
         let mut requested = false;
         let (apps, staging_cleared) = match d
-            .install_bundle(
-                &signed.path,
+            .install_ipa(
+                &signed.package,
                 &signed.view.bundle_id,
                 &nonce,
                 || {
@@ -1552,8 +1497,8 @@ impl Engine {
             }
         };
         let cleared = staging_cleared && pending.clear(&self.ws, &udid, &bundle_id).is_ok();
-        let shared_install = signed.shared.is_some();
-        let receipt = match &signed.shared {
+        let shared_install = signed.verified.shared.is_some();
+        let receipt = match &signed.verified.shared {
             Some(proof) => proof.save_receipt(&self.ws, &signed.team, &udid, &bundle_id),
             None => wildcard::clear_receipt(&self.ws, &udid, &bundle_id),
         };
@@ -1873,22 +1818,28 @@ mod tests {
         pending.save(&ws, "device").unwrap();
 
         let scratch = Scratch::new(&root.0).unwrap();
-        let path = scratch.0.clone();
+        let path = scratch.0.join("signed.ipa");
+        let bytes = b"synthetic IPA";
+        std::fs::write(&path, bytes).unwrap();
         let view = SignedView {
             id: "new-signed-id".into(),
             bundle_id: "example.app".into(),
             profiles: vec![],
             extension_mode: ExtensionMode::Separate,
+            archive_size: bytes.len() as u64,
         };
         let mut engine = Engine::new(Workspace::open(root.0.clone()).unwrap()).unwrap();
         engine.signed = Some(Signed {
             view,
             _scratch: scratch,
-            path: path.clone(),
+            package: ipa::PackedIpa {
+                path: path.clone(),
+                size: bytes.len() as u64,
+                digest: ring::digest::digest(&ring::digest::SHA256, bytes),
+            },
+            verified: ipa::tests::verified_fixture(),
             team: "TEAM".into(),
             udid: "device".into(),
-            certificate_fingerprint: "synthetic".into(),
-            shared: None,
             expires_at: Instant::now() + SIGNED_INSTALL_WINDOW,
         });
         for (id, confirm, retry, expected) in [
@@ -1900,7 +1851,7 @@ mod tests {
             let error = engine.install(id, confirm, retry).await.unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
-        assert!(path.is_dir());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(
             engine
                 .acknowledge_install("example.app", true)
@@ -1930,6 +1881,7 @@ mod tests {
             .run(Command::Action(Action::DiscardSigned))
             .await
             .unwrap();
+        assert!(!path.exists());
         assert!(
             PendingInstalls::read(&ws, "device")
                 .unwrap()
