@@ -18,6 +18,7 @@ function loadApp() {
     hidden: true,
     addEventListener() {},
     querySelectorAll(selector) {
+      if (selector === '#extension-list input') return (nodes.get('extension-list')?.children || []).map(row => row.children[0]);
       return selector === '[data-expiration]' ? [label] : [];
     },
     createElement: createNode,
@@ -78,31 +79,189 @@ test('IPA upload checks and deadline follow the server limits', async () => {
   })()`, context);
 });
 
-test('signing shares an App ID only after eligibility and confirms extension removal', async () => {
+test('selective removal sends only checked bundle IDs after confirmation and resets on import', async () => {
   const { context } = loadApp();
   await vm.runInContext(`(async () => {
-    state = {ipa: {extensions: 2}, shared_profile: {available: false}};
-    el('expected-id').value = 'com.example.app.TEAM';
+    state = {ipa:{extensions:[
+      {bundle_id:'com.app.widget',name:'<Widget>'},
+      {bundle_id:'com.app.share',name:'Share'}
+    ]}, paired:true, selected_team:'TEAM'};
+    online = true;
+    for (const {input} of Object.values(uploads)) el(input).files = [];
+    el('expected-id').value = 'com.app.TEAM';
     const requests = [];
-    let confirmation;
+    let confirmation, accept=false;
     act = async payload => { requests.push(payload); };
-    confirmAction = async (_title, text) => { confirmation = text; return true; };
+    confirmAction = async (_title, text) => { confirmation = text; return accept; };
     renderFeedback = () => {};
-    el('extension-mode').value = 'shared';
+    resetExtensionChoices(state.ipa);
+    assert.equal(el('extension-mode').value,'separate');
+    assert.equal(el('extension-list').children[0].children[1].textContent,'<Widget>');
+    el('extension-mode').value = 'custom';
+    el('extension-mode').onchange();
+    assert.equal(el('extension-choices').hidden,false);
+    assert.match(el('extension-summary').textContent,/3 个 App ID/);
+    const [widget, share] = extensionInputs();
+    widget.checked=false; share.checked=false; share.onchange();
+    assert.equal(el('sign').disabled,true);
+    assert.equal(el('extension-mode').disabled,false);
     await el('sign').onclick();
-    assert.equal(requests.length, 0);
-
-    state.shared_profile.available = true;
-    el('embed-private-key').checked = true;
+    assert.equal(confirmation,undefined);
+    share.checked=true; share.onchange();
+    assert.equal(el('sign').disabled,false);
+    assert.match(el('extension-summary').textContent,/2 个 App ID/);
     await el('sign').onclick();
-    assert.equal(requests[0].extension_mode, 'shared');
-    assert.equal(requests[0].embed_private_key, false);
-    assert.match(confirmation, /保留扩展/);
-
+    assert.equal(requests.length,0);
+    assert.match(confirmation,/com.app.share/);
+    assert.doesNotMatch(confirmation,/com.app.widget/);
+    accept=true;
+    await el('sign').onclick();
+    assert.equal(requests[0].extension_mode, 'custom');
+    assert.deepEqual(requests[0].keep_extensions, ['com.app.share']);
     el('extension-mode').value = 'remove';
+    el('extension-mode').onchange();
+    assert.equal(el('extension-choices').hidden,true);
     await el('sign').onclick();
     assert.equal(requests[1].extension_mode, 'remove');
-    assert.match(confirmation, /移除扩展/);
+    assert.equal(requests[1].keep_extensions, undefined);
+    assert.match(confirmation, /移除全部扩展/);
+    resetExtensionChoices(state.ipa);
+    assert.equal(el('extension-mode').value,'separate');
+    assert.equal(selectedExtensions().length,2);
+  })()`, context);
+});
+
+test('device identity, saved mode and inferred extensions are distinguished before refresh', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    const app={id:'app',name:'App',team:'T',components:[{bundle_id:'app'},{bundle_id:'app.share'}]};
+    assert.match(extensionSource({...app,shared_extensions:1}),/设备签名.*1 个共用、1 个独立/);
+    assert.match(extensionSource({...app,shared_extensions:0}),/设备签名.*1 个独立/);
+    assert.match(extensionSource({components:[{bundle_id:'app'}],shared_extensions:0,missing_extensions:['app.share']}),/设备签名.*1 个独立/);
+    assert.match(extensionSource({...app,extension_mode:'custom'}),/安装记录.*按需保留/);
+    assert.match(extensionSource(app),/按前缀推断/);
+    state = {paired:true, logged_in:true, inventory_complete:true, selected_team:'T', managed_apps:[app]};
+    let message;
+    confirmAction=async (_title,text)=>{message=text;return false;};
+    await refreshApps(['app']);
+    assert.match(message,/前缀推断/);
+    app.shared_extensions=1;
+    await refreshApps(['app']);
+    assert.doesNotMatch(message,/前缀推断/);
+  })()`, context);
+});
+
+test('Web refresh sends the projected components and excludes incomplete installs', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    state = {paired:true, logged_in:true, inventory_complete:true, selected_team:'T', managed_apps:[
+      {id:'app',name:'App',team:'T',extension_mode:'main_profile',components:[{bundle_id:'app'}]},
+      {id:'other',name:'Other',team:'T',extension_mode:'custom',components:[{bundle_id:'other'},{bundle_id:'other.widget'}]},
+      {id:'partial',team:'T',missing_extensions:['partial.share']}
+    ]};
+    assert.deepEqual(refreshIds(),['app','other']);
+    let request;
+    act=async payload=>{request=payload;};
+    confirmAction=async()=>true;
+    await refreshApps(['partial']);
+    assert.equal(request,undefined);
+    await refreshApps(refreshIds());
+    assert.deepEqual(request.component_ids,['app','other','other.widget']);
+  })()`, context);
+});
+
+test('install options are populated and key sharing starts hidden and disabled', () => {
+  const html = fs.readFileSync(__dirname + '/index.html', 'utf8');
+  assert.doesNotMatch(html, /<details\b[^>]*>\s*<summary>[^<]*<\/summary>\s*<\/details>/i);
+  assert.match(html, /<label[^>]*id="key-embedding-option"[^>]* hidden>/);
+  assert.match(html, /<input id="embed-private-key" type="checkbox" disabled>/);
+});
+
+test('only a supported IPA can request key sharing and each import needs consent', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    state = {paired:true, selected_team:'TEAM'};
+    online = true;
+    for (const {input} of Object.values(uploads)) el(input).files = [];
+    const option = el('key-embedding-option'), key = el('embed-private-key');
+    const requests = [];
+    let message, accepted = true;
+    confirmAction = async (_title, text) => { message = text; return accepted; };
+    act = async payload => requests.push(payload);
+    updateButtons();
+    assert.equal(option.hidden, true);
+    state.ipa = {extensions:[], supports_key_embedding:false};
+    el('expected-id').value = 'com.example.app.TEAM';
+    updateButtons();
+    assert.equal(option.hidden, true);
+    assert.equal(key.disabled, true);
+    key.checked = true;
+    await el('sign').onclick();
+    assert.equal(requests[0].embed_private_key, false);
+    assert.doesNotMatch(message, /P12/);
+
+    state.ipa = {extensions:[], supports_key_embedding:true, main_profile_blocker:'此工具依赖专用签名配置'};
+    el('expected-id').value = 'com.SideStore.SideStore.TEAM';
+    resetExtensionChoices(state.ipa);
+    updateButtons();
+    assert.equal(el('main-profile-option').disabled, true);
+    assert.equal(el('main-profile-blocker').textContent, state.ipa.main_profile_blocker);
+    assert.equal(option.hidden, false);
+    assert.equal(key.disabled, false);
+    assert.equal(key.checked, false);
+    key.checked = true;
+    resetExtensionChoices(state.ipa);
+    assert.equal(key.checked, false);
+    key.checked = true;
+    accepted = false;
+    await el('sign').onclick();
+    assert.match(message, /含私钥的加密 P12/);
+    assert.equal(requests.length, 1);
+    accepted = true;
+    await el('sign').onclick();
+    assert.equal(requests[1].embed_private_key, true);
+    assert.equal(key.checked, false);
+    resetExtensionChoices({extensions:[]});
+    assert.equal(el('main-profile-option').disabled, false);
+    assert.equal(el('main-profile-blocker').hidden, true);
+  })()`, context);
+});
+
+test('main profile signing is explicit and new-install only', async () => {
+  const { context } = loadApp();
+  await vm.runInContext(`(async () => {
+    const bundle_id = 'com.example.app.TEAM';
+    state = {ipa: {supports_key_embedding:true, extensions: [{bundle_id:'com.example.app.ext',name:'Ext'}]}, paired: true, selected_team: 'TEAM'};
+    for (const {input} of Object.values(uploads)) el(input).files = [];
+    el('expected-id').value = bundle_id;
+    el('embed-private-key').checked = true;
+    el('extension-mode').value = 'main_profile';
+    el('extension-mode').onchange();
+    assert.equal(el('embed-private-key').checked, false);
+    assert.equal(el('key-embedding-option').hidden, true);
+    assert.equal(el('main-profile-hint').hidden, false);
+    assert.equal(el('extension-choices').hidden, true);
+    const requests = [];
+    let message;
+    let accepted = false;
+    confirmAction = async (_title, text) => { message = text; return accepted; };
+    act = async payload => requests.push(payload);
+    await el('sign').onclick();
+    assert.equal(requests.length, 0);
+    for (const text of ['仅限新装', '使用主描述文件', '钥匙串', '拒装']) assert.ok(message.includes(text));
+    accepted = true;
+    await el('sign').onclick();
+    assert.equal(requests[0].extension_mode, 'main_profile');
+    assert.equal(requests[0].embed_private_key, false);
+    await confirmInstall({bundle_id, extension_mode: 'main_profile', archive_size: 128});
+    assert.match(message, /仅限新装/);
+    assert.doesNotMatch(message, /尝试兼容的覆盖安装/);
+    state.ipa.extensions = [];
+    updateButtons();
+    assert.equal(el('key-embedding-option').hidden, false);
+    await el('sign').onclick();
+    assert.equal(requests[2].extension_mode, 'separate');
+    assert.equal(requests[2].embed_private_key, false);
   })()`, context);
 });
 
@@ -184,6 +343,15 @@ test('installation retry requires readback, a matching signed package, and confi
     assert.ok(confirmations[1].includes('上传签好的 IPA（3.00 MiB）'));
     assert.deepEqual(requests, [{ action: 'install', id: 'signed-package', confirm: true, retry: true }]);
 
+    state.signed.extension_mode = 'main_profile';
+    renderPendingInstalls(state);
+    assert.equal(list.children[0].children[1].children[0].textContent, '清理并重试安装');
+    state.pending_installs[0].version = '1.0';
+    renderPendingInstalls(state);
+    assert.equal(list.children[0].children[1].children.length, 1);
+    assert.equal(list.children[0].children[1].children[0].textContent, '仅清理暂存');
+    assert.match(list.children[0].children[0].children[1].textContent, /仅限新装/);
+    state.pending_installs[0].version = null;
     state.signed = null;
     renderPendingInstalls(state);
     const [chooseIpa, cleanupOnly] = list.children[0].children[1].children;

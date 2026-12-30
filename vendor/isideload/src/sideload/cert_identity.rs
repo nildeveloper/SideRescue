@@ -117,10 +117,10 @@ impl CertificateIdentity {
         storage: &dyn SideloadingStorage,
         max_certs_behavior: &MaxCertsBehavior<C>,
     ) -> Result<Self, Report> {
+        // A failed lookup is not evidence that we need a new certificate.
+        let certs = developer_session.list_ios_certs(team).await?;
         let pr = Self::retrieve_private_key(apple_email, storage).await?;
-
-        let found = Self::find_matching(&pr, machine_name, developer_session, team).await;
-        if let Ok(Some((cert, x509_cert))) = found {
+        if let Some((cert, x509_cert)) = Self::find_matching(&pr.to_public_key(), &certs)? {
             info!("Found matching certificate");
             return Ok(Self {
                 machine_id: cert.machine_id.clone().unwrap_or_default(),
@@ -130,9 +130,6 @@ impl CertificateIdentity {
             });
         }
 
-        if let Err(e) = found {
-            error!("Failed to check for matching certificate: {:?}", e);
-        }
         info!("Requesting new certificate");
         let (cert, x509_cert) = Self::request_certificate(
             &pr,
@@ -246,44 +243,25 @@ impl CertificateIdentity {
         Ok(private_key)
     }
 
-    async fn find_matching(
-        private_key: &RsaPrivateKey,
-        machine_name: &str,
-        developer_session: &mut DeveloperSession,
-        team: &DeveloperTeam,
-    ) -> Result<Option<(DevelopmentCertificate, Certificate)>, Report> {
-        let public_key_der = private_key
-            .to_public_key()
-            .to_pkcs1_der()?
-            .as_bytes()
-            .to_vec();
-        for cert in developer_session
-            .list_ios_certs(team)
-            .await?
-            .iter()
-            .filter(|c| {
-                c.cert_content.is_some()
-                    && c.machine_name.as_deref().unwrap_or("") == machine_name
-                    && c.machine_id.is_some()
-            })
-        {
-            let x509_cert =
-                Certificate::from_der(cert.cert_content.as_ref().ok_or_report()?.as_ref())?;
-
-            let apple_public_key_der = x509_cert
-                .tbs_certificate
-                .subject_public_key_info
-                .subject_public_key
-                .as_bytes()
-                .ok_or_report()?
-                .to_vec();
-
-            if public_key_der == apple_public_key_der {
-                return Ok(Some((cert.clone(), x509_cert)));
+    /// The caller scopes certificates to the selected team and any pinned identity.
+    /// Machine names are display labels and are not proof of key ownership.
+    pub fn find_matching<'a>(
+        key: &rsa::RsaPublicKey,
+        certs: impl IntoIterator<Item = &'a DevelopmentCertificate>,
+    ) -> Result<Option<(&'a DevelopmentCertificate, Certificate)>, Report> {
+        let public = key.to_pkcs1_der()?;
+        let mut found = None;
+        for cert in certs.into_iter().filter(|c| c.is_active()) {
+            let x509 = Certificate::from_der(cert.cert_content.as_ref().ok_or_report()?.as_ref())?;
+            let spki = &x509.tbs_certificate.subject_public_key_info;
+            if spki.subject_public_key.as_bytes() == Some(public.as_bytes()) {
+                if found.is_some() {
+                    bail!(SideloadError::AmbiguousCertificate);
+                }
+                found = Some((cert, x509));
             }
         }
-
-        Ok(None)
+        Ok(found)
     }
 
     async fn request_certificate<C: MaxCertsCallback>(
@@ -309,24 +287,21 @@ impl CertificateIdentity {
                 Ok(request) => {
                     let apple_certs = developer_session.list_ios_certs(team).await?;
 
-                    let apple_cert = apple_certs
-                        .iter()
-                        .find(|c| c.certificate_id == Some(request.cert_request_id.clone()))
-                        .ok_or_else(|| {
-                            report!("Failed to find certificate after submitting CSR")
-                        })?;
-
-                    let x509_cert = Certificate::from_der(
-                        apple_cert
-                            .cert_content
-                            .as_ref()
-                            .ok_or_else(|| report!("Certificate content missing"))?
-                            .as_ref(),
-                    )?;
+                    let issued = apple_certs.iter().filter(|cert| {
+                        cert.certificate_id.as_deref() == Some(request.cert_request_id.as_str())
+                    });
+                    let (apple_cert, x509_cert) =
+                        Self::find_matching(&private_key.to_public_key(), issued)?.ok_or_else(
+                            || report!("No active certificate matching the submitted CSR"),
+                        )?;
 
                     return Ok((apple_cert.clone(), x509_cert));
                 }
                 Err(e) => {
+                    // Never retry or refresh the list to revoke anything in error-only mode.
+                    if matches!(max_certs_behavior, MaxCertsBehavior::Error) {
+                        return Err(e);
+                    }
                     let error = e
                         .iter_reports()
                         .find_map(|node| node.downcast_current_context::<SideloadError>());

@@ -1,7 +1,14 @@
 //! Conservative projection of installed apps and device profiles. A matching
 //! profile is evidence of a development-signing candidate, not proof of the
 //! installed executable's signer or effective expiry.
-use crate::{Result, device::App, profiles::Profile};
+use crate::{
+    Result,
+    device::{App, PluginSignatures},
+    ipa::ExtensionMode,
+    profiles::{self, Profile},
+    recovery::InstallModes,
+    storage::Workspace,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +26,11 @@ pub struct ManagedApp {
     pub name: String,
     pub version: String,
     pub team: String,
+    pub extension_mode: Option<ExtensionMode>,
+    // Some(0) means iOS reported independent extensions only. None means
+    // this projection used a saved installation or the legacy prefix rule.
+    pub shared_extensions: Option<usize>,
+    pub missing_extensions: Vec<String>,
     pub components: Vec<Component>,
     pub expiration: String,
 }
@@ -30,36 +42,59 @@ fn child_of(id: &str, parent: &str) -> bool {
     id.strip_prefix(parent)
         .is_some_and(|tail| tail.starts_with('.') && tail.len() > 1)
 }
-pub(crate) fn matches_main(app: &App, p: &Profile) -> bool {
-    p.bundle_id == app.id
-        && app.development != Some(false)
+fn matches_identity(app: &App, p: &Profile) -> bool {
+    app.development != Some(false)
         && app.team.as_ref().is_none_or(|t| t == &p.team)
         && app.application_identifier.as_ref().is_none_or(|id| {
-            id.split_once('.')
-                .is_some_and(|(prefix, bundle)| bundle == app.id && p.prefixes.contains(prefix))
+            let Some((prefix, bundle)) = id.split_once('.') else {
+                return false;
+            };
+            bundle == app.id
+                && p.prefixes.contains(prefix)
+                && p.entitlements
+                    .get("application-identifier")
+                    .and_then(plist::Value::as_string)
+                    .and_then(|value| value.split_once('.'))
+                    == Some((prefix, p.bundle_id.as_str()))
         })
+}
+
+pub(crate) fn matches_main(app: &App, p: &Profile) -> bool {
+    p.bundle_id == app.id && matches_identity(app, p)
 }
 
 pub(crate) fn renewal_candidates<'a>(
     profiles: &'a [Profile],
     new: &Profile,
     udid: &str,
-    app: Option<&App>,
+    owner: &App,
 ) -> Vec<&'a Profile> {
     profiles
         .iter()
         .filter(|p| {
             p.bundle_id == new.bundle_id
                 && p.team == new.team
-                // An explicit device list for a development profile rules out
-                // profiles for other devices. Keep ambiguous records for validation.
-                && (!p.development || p.devices.is_empty() || p.devices.contains(udid))
-                && app.is_none_or(|app| matches_main(app, p))
+                && eligible(p, udid)
+                && matches_identity(owner, p)
         })
         .collect()
 }
 
-pub fn apps(apps: &[App], profiles: &[Profile], udid: &str) -> Vec<ManagedApp> {
+pub fn device_apps(
+    ws: &Workspace,
+    installed: &[App],
+    profiles: &[Profile],
+    udid: &str,
+) -> Result<Vec<ManagedApp>> {
+    Ok(apps(
+        installed,
+        profiles,
+        udid,
+        &InstallModes::read(ws, udid)?,
+    ))
+}
+
+fn apps(apps: &[App], profiles: &[Profile], udid: &str, modes: &InstallModes) -> Vec<ManagedApp> {
     let eligible_profiles: Vec<_> = profiles.iter().filter(|p| eligible(p, udid)).collect();
     let mut result = Vec::new();
     for app in apps {
@@ -72,15 +107,48 @@ pub fn apps(apps: &[App], profiles: &[Profile], udid: &str) -> Vec<ManagedApp> {
             continue;
         }
         let team = *teams.first().unwrap();
+        let saved = modes.get(app, team);
+        let (expected, shared_extensions, extension_mode) = match &app.plugins {
+            PluginSignatures::Known {
+                shared,
+                independent,
+            } => {
+                let mode = match (*shared, independent.is_empty()) {
+                    (_, true) => Some(ExtensionMode::MainProfile),
+                    (0, _)
+                        if saved.is_some_and(|s| {
+                            s.mode == ExtensionMode::Custom && s.registered().eq(independent.iter())
+                        }) =>
+                    {
+                        Some(ExtensionMode::Custom)
+                    }
+                    (0, _) => Some(ExtensionMode::Separate),
+                    _ => None, // Mixed signing identities cannot be described by a single installation mode.
+                };
+                (
+                    Some(independent.iter().collect::<BTreeSet<_>>()),
+                    Some(*shared),
+                    mode,
+                )
+            }
+            _ => (
+                saved.map(|s| s.registered().collect()),
+                None,
+                saved.map(|s| s.mode),
+            ),
+        };
         let mut groups: BTreeMap<&str, Vec<&Profile>> = BTreeMap::new();
         for &p in &eligible_profiles {
-            if p.team != team {
+            if p.team != team || !matches_identity(app, p) {
                 continue;
             }
             // A descendant of a separately installed app must never be treated
             // as an extension of this app. Prefix matching is only a candidate.
-            let belongs = matches_main(app, p)
+            let belongs = p.bundle_id == app.id
                 || (child_of(&p.bundle_id, &app.id)
+                    && expected
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&p.bundle_id))
                     && !apps.iter().any(|other| {
                         other.id != app.id
                             && child_of(&other.id, &app.id)
@@ -90,10 +158,18 @@ pub fn apps(apps: &[App], profiles: &[Profile], udid: &str) -> Vec<ManagedApp> {
                 groups.entry(&p.bundle_id).or_default().push(p);
             }
         }
+        let missing_extensions = expected
+            .into_iter()
+            .flatten()
+            .filter(|id| !groups.contains_key(id.as_str()))
+            .cloned()
+            .collect();
         let mut components = Vec::new();
         let mut earliest: Option<&Profile> = None;
         for (id, candidates) in groups {
-            let newest = *candidates.iter().max_by_key(|p| p.date).unwrap();
+            let newest = profiles::latest(&candidates)
+                .max_by_key(|p| p.date)
+                .unwrap();
             if earliest.is_none_or(|p| newest.date < p.date) {
                 earliest = Some(newest);
             }
@@ -109,6 +185,9 @@ pub fn apps(apps: &[App], profiles: &[Profile], udid: &str) -> Vec<ManagedApp> {
                 name: app.name.clone(),
                 version: app.version.clone(),
                 team: team.into(),
+                extension_mode,
+                shared_extensions,
+                missing_extensions,
                 components,
                 expiration: earliest.expiration.clone(),
             });
@@ -119,9 +198,18 @@ pub fn apps(apps: &[App], profiles: &[Profile], udid: &str) -> Vec<ManagedApp> {
 }
 
 fn find_app<'a>(apps: &'a [ManagedApp], id: &str, team: &str) -> Result<&'a ManagedApp> {
-    apps.iter()
+    let app = apps
+        .iter()
         .find(|app| app.id == id && app.team == team)
-        .ok_or_else(|| "应用已变化或不属于当前团队，请刷新列表".into())
+        .ok_or("应用已变化或不属于当前团队，请刷新列表")?;
+    if !app.missing_extensions.is_empty() {
+        return Err(format!(
+            "应用 {id} 缺少可核对的扩展描述文件，无法完整续签。{}",
+            app.missing_extensions.join("、")
+        )
+        .into());
+    }
+    Ok(app)
 }
 
 pub fn select<'a>(
@@ -193,6 +281,7 @@ mod tests {
             development,
             application_identifier: None,
             access_groups: None,
+            plugins: Default::default(),
         }
     }
     fn profile(id: &str, team: &str, n: u64) -> Profile {
@@ -204,8 +293,12 @@ mod tests {
             certs: BTreeSet::from(["cert".into()]),
             devices: BTreeSet::from(["device".into()]),
             prefixes: BTreeSet::from([team.into()]),
-            entitlements: plist::Dictionary::new(),
+            entitlements: plist::Dictionary::from_iter([(
+                "application-identifier",
+                format!("{team}.{id}"),
+            )]),
             date: UNIX_EPOCH + Duration::from_secs(n),
+            created: None,
             development: true,
         }
     }
@@ -230,7 +323,7 @@ mod tests {
         let mut unrelated = profile("test.app.foreign", "T", 9);
         unrelated.devices = BTreeSet::from(["other".into()]);
         p.push(unrelated);
-        let found = apps(&installed, &p, "device");
+        let found = apps(&installed, &p, "device", &InstallModes::default());
         assert_eq!(found.len(), 2);
         let main = found.iter().find(|a| a.id == "test.app").unwrap();
         assert_eq!(
@@ -250,6 +343,162 @@ mod tests {
         assert!(select(&found, &["uninstalled".into()], "T").is_err());
     }
     #[test]
+    fn confirmed_install_scope_survives_restart_and_drives_both_refresh_paths() {
+        let root = crate::storage::Scratch::new(&std::env::temp_dir()).unwrap();
+        let ws = Workspace::open(root.0.clone()).unwrap();
+        let mut installed = [app("test.app", Some("T"), Some(true))];
+        installed[0].application_identifier = Some("T.test.app".into());
+        let mut main = profile("test.app", "T", 8);
+        main.entitlements
+            .insert("application-identifier".into(), "T.test.app".into());
+        let profiles = [
+            main,
+            profile("test.app.widget", "T", 6),
+            profile("test.app.old", "T", 1),
+        ];
+        let ids = ["test.app".to_owned()];
+        let mut signed = crate::ipa::tests::verified_fixture();
+
+        for mode in [
+            ExtensionMode::Separate,
+            ExtensionMode::MainProfile,
+            ExtensionMode::Remove,
+            ExtensionMode::Custom,
+        ] {
+            let own_profile = matches!(mode, ExtensionMode::Separate | ExtensionMode::Custom);
+            signed.profiles = profiles[..if own_profile { 2 } else { 1 }].to_vec();
+            signed.extensions = if mode == ExtensionMode::Remove {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from(["test.app.widget".into()])
+            };
+            InstallModes::record(&ws, "device", &installed, &ids[0], mode, &signed).unwrap();
+            let reopened = Workspace::open(root.0.clone()).unwrap();
+            let found = device_apps(&reopened, &installed, &profiles, "device").unwrap();
+            assert_eq!(found[0].extension_mode, Some(mode));
+            assert_eq!(
+                found[0].expiration,
+                profiles[usize::from(own_profile)].expiration
+            );
+            let web = select(&found, &ids, "T").unwrap().1;
+            let cli = refresh_batches(&found, &ids, "T").unwrap();
+            assert_eq!(
+                web,
+                signed
+                    .profiles
+                    .iter()
+                    .map(|p| p.bundle_id.clone())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(cli[0].component_ids, web.into_iter().collect());
+        }
+        // A failed readback must not replace the last confirmed selection.
+        assert!(
+            InstallModes::record(&ws, "device", &[], &ids[0], ExtensionMode::Remove, &signed)
+                .is_err()
+        );
+        let missing = device_apps(&ws, &installed, &profiles[..1], "device").unwrap();
+        assert_eq!(missing[0].missing_extensions, ["test.app.widget"]);
+        assert!(select(&missing, &ids, "T").is_err());
+        assert!(refresh_batches(&missing, &ids, "T").is_err());
+        let mut independent = installed.to_vec();
+        independent.push(app("test.app.widget", Some("T"), Some(true)));
+        let found = device_apps(&ws, &independent, &profiles, "device").unwrap();
+        assert!(select(&found, &ids, "T").is_err());
+        assert!(select(&found, &["test.app.widget".into()], "T").is_ok());
+        assert!(
+            InstallModes::read(&ws, "second")
+                .unwrap()
+                .get(&installed[0], "T")
+                .is_none()
+        );
+        assert!(
+            InstallModes::read(&ws, "device")
+                .unwrap()
+                .get(&installed[0], "OTHER")
+                .is_none()
+        );
+        installed[0].version = "2".into();
+        let legacy = device_apps(&ws, &installed, &profiles, "device").unwrap();
+        assert_eq!(legacy[0].extension_mode, None);
+        assert_eq!(legacy[0].components.len(), 3);
+    }
+
+    #[test]
+    fn device_signing_overrides_saved_mode_and_ignores_stale_extension_profiles() {
+        let root = crate::storage::Scratch::new(&std::env::temp_dir()).unwrap();
+        let ws = Workspace::open(root.0.clone()).unwrap();
+        let mut installed = app("test.app", Some("T"), Some(true));
+        installed.application_identifier = Some("T.test.app".into());
+        let ids = [installed.id.clone()];
+        let mut previous = profile("test.app", "T", 21);
+        previous.created = Some(UNIX_EPOCH);
+        let mut main = profile("test.app", "T", 8);
+        main.created = Some(UNIX_EPOCH + Duration::from_secs(3600));
+        let profiles = [
+            previous,
+            main,
+            profile("test.app.widget", "T", 1),
+            profile("test.app.share", "T", 5),
+        ];
+        let mut signed = crate::ipa::tests::verified_fixture();
+        signed.profiles = vec![profiles[1].clone(), profiles[2].clone()];
+        signed.extensions.insert("test.app.widget".into());
+        InstallModes::record(
+            &ws,
+            "device",
+            std::slice::from_ref(&installed),
+            &ids[0],
+            ExtensionMode::Separate,
+            &signed,
+        )
+        .unwrap();
+        let project = |app: &App, profiles: &[Profile]| {
+            device_apps(&ws, std::slice::from_ref(app), profiles, "device").unwrap()
+        };
+
+        installed.plugins = PluginSignatures::Known {
+            shared: 2,
+            independent: BTreeSet::new(),
+        };
+        let shared = project(&installed, &profiles);
+        assert_eq!(shared[0].shared_extensions, Some(2));
+        assert_eq!(shared[0].extension_mode, Some(ExtensionMode::MainProfile));
+        assert_eq!(shared[0].expiration, profiles[1].expiration);
+        assert_eq!(shared[0].components[0].history_count, 2);
+        assert_eq!(select(&shared, &ids, "T").unwrap().1, ids);
+        assert_eq!(
+            refresh_batches(&shared, &ids, "T").unwrap()[0]
+                .component_ids
+                .len(),
+            1
+        );
+        installed.plugins = PluginSignatures::Known {
+            shared: 1,
+            independent: BTreeSet::from(["test.app.share".into()]),
+        };
+        let mixed = project(&installed, &profiles);
+        assert_eq!(mixed[0].extension_mode, None);
+        assert_eq!(mixed[0].expiration, profiles[3].expiration);
+        assert_eq!(
+            select(&mixed, &ids, "T").unwrap().1,
+            ["test.app", "test.app.share"]
+        );
+        assert_eq!(
+            refresh_batches(&mixed, &ids, "T").unwrap()[0].component_ids,
+            BTreeSet::from(["test.app".into(), "test.app.share".into()])
+        );
+        assert!(select(&project(&installed, &profiles[..3]), &ids, "T").is_err());
+        installed.plugins = PluginSignatures::Incomplete;
+        let fallback = project(&installed, &profiles);
+        assert_eq!(fallback[0].shared_extensions, None);
+        assert_eq!(
+            select(&fallback, &ids, "T").unwrap().1,
+            ["test.app", "test.app.widget"]
+        );
+    }
+
+    #[test]
     fn unknown_team_needs_unique_exact_development_profile() {
         let installed = vec![
             app("test.app", None, None),
@@ -260,14 +509,25 @@ mod tests {
             profile("test.app", "X", 2),
             profile("wildcard.*", "T", 4),
         ];
-        assert!(apps(&installed, &p, "device").is_empty());
-        assert_eq!(apps(&installed, &p[..1], "device").len(), 1);
+        assert!(apps(&installed, &p, "device", &InstallModes::default()).is_empty());
+        assert_eq!(
+            apps(&installed, &p[..1], "device", &InstallModes::default()).len(),
+            1
+        );
     }
     #[test]
     fn rejects_explicit_application_identifier_mismatch() {
         let mut installed = app("test.app", Some("T"), Some(true));
         installed.application_identifier = Some("X.test.app".into());
-        assert!(apps(&[installed], &[profile("test.app", "T", 1)], "device").is_empty());
+        assert!(
+            apps(
+                &[installed],
+                &[profile("test.app", "T", 1)],
+                "device",
+                &InstallModes::default()
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -283,7 +543,7 @@ mod tests {
         other_key.certs = BTreeSet::from(["other-cert".into()]);
         let profiles = [current, other_device, other_prefix, other_key];
 
-        let candidates = renewal_candidates(&profiles, &profiles[0], "device", Some(&installed));
+        let candidates = renewal_candidates(&profiles, &profiles[0], "device", &installed);
         assert_eq!(
             candidates
                 .iter()
@@ -291,8 +551,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["test.app-T-1", "test.app-T-4"]
         );
+        installed.application_identifier = None;
         assert_eq!(
-            renewal_candidates(&profiles, &profiles[0], "device", None).len(),
+            renewal_candidates(&profiles, &profiles[0], "device", &installed).len(),
             3
         );
     }

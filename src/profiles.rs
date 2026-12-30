@@ -170,6 +170,8 @@ pub struct Profile {
     pub entitlements: Dictionary,
     #[serde(skip_serializing)]
     pub date: SystemTime,
+    #[serde(skip_serializing)]
+    pub created: Option<SystemTime>,
     pub development: bool,
 }
 pub fn parse(raw: &[u8]) -> Result<Profile> {
@@ -203,6 +205,14 @@ fn from_plist(d: &Dictionary) -> Result<Profile> {
         return Err("invalid profile prefix or bundle".into());
     }
     let bundle_id = bundle.to_owned();
+    let created = d
+        .get("CreationDate")
+        .map(|v| {
+            v.as_date()
+                .map(SystemTime::from)
+                .ok_or("invalid creation date")
+        })
+        .transpose()?;
     let date = d
         .get("ExpirationDate")
         .and_then(Value::as_date)
@@ -229,6 +239,7 @@ fn from_plist(d: &Dictionary) -> Result<Profile> {
         bundle_id,
         expiration: date.to_xml_format(),
         date: date.into(),
+        created,
         certs,
         devices,
         prefixes,
@@ -242,6 +253,18 @@ pub fn parse_all(raw: &[Vec<u8>]) -> (Vec<Profile>, usize) {
     let failed = raw.len() - entries.len();
     (entries, failed)
 }
+// Compare like timestamps for the entire identity. A missing CreationDate
+// cannot be compared to another profile's expiration. Keep ties for validation.
+pub fn latest<'a>(profiles: &[&'a Profile]) -> impl Iterator<Item = &'a Profile> {
+    let issued = profiles.iter().all(|p| p.created.is_some());
+    let timestamp = move |p: &Profile| if issued { p.created.unwrap() } else { p.date };
+    let newest = profiles.iter().map(|p| timestamp(p)).max();
+    profiles
+        .iter()
+        .copied()
+        .filter(move |p| Some(timestamp(p)) == newest)
+}
+
 // An already-present profile must match the downloaded profile byte for byte.
 pub fn check_renewal(
     old: &[&Profile],
@@ -251,13 +274,12 @@ pub fn check_renewal(
     now: SystemTime,
     already_present: bool,
 ) -> Result<()> {
-    // Only profiles that can authorize a currently active signer affect renewal.
-    let mut candidates = old
-        .iter()
+    // Never fall back to an older identity just because the newest one fails a check.
+    let mut candidates = latest(old)
         .filter(|p| !p.certs.is_disjoint(active))
         .peekable();
     if candidates.peek().is_none() {
-        return Err("没有匹配的旧描述文件包含 Apple 当前有效的签名证书".into());
+        return Err("最新的匹配描述文件未包含 Apple 当前有效的签名证书".into());
     }
     if !new.development
         || new.bundle_id.contains('*')
@@ -267,13 +289,23 @@ pub fn check_renewal(
     {
         return Err("Apple 返回的描述文件无法用于此设备的开发签名".into());
     }
-    for p in candidates {
+    // The most recent profile is only a candidate. Its UUID does not tell us
+    // which still-active certificate signed the installed binary.
+    for p in old.iter().filter(|p| !p.certs.is_disjoint(active)) {
         if p.team != new.team || p.bundle_id != new.bundle_id || p.prefixes != new.prefixes {
             return Err("新旧描述文件的团队、App ID 或签名前缀不一致".into());
         }
         if !p.development || !p.devices.contains(udid) {
             return Err("设备上的旧描述文件类型或适用设备不匹配".into());
         }
+        if p.certs
+            .intersection(active)
+            .any(|fp| !new.certs.contains(fp))
+        {
+            return Err("Apple 返回的新描述文件缺少 App 可能仍在使用的签名证书".into());
+        }
+    }
+    for p in candidates {
         if p.entitlements != new.entitlements {
             let field = p
                 .entitlements
@@ -285,13 +317,10 @@ pub fn check_renewal(
             let field = field.chars().take(96).collect::<String>();
             return Err(format!("新旧描述文件的签名权限不一致（{field}）").into());
         }
-        if p.certs
-            .intersection(active)
-            .any(|fp| !new.certs.contains(fp))
+        if matches!((new.created, p.created), (Some(n), Some(o)) if n < o)
+            || new.date < p.date
+            || (!already_present && (new.date == p.date || new.uuid == p.uuid))
         {
-            return Err("Apple 返回的新描述文件缺少 App 可能仍在使用的签名证书".into());
-        }
-        if !already_present && (new.date <= p.date || new.uuid == p.uuid) {
             return Err("Apple 尚未签发有效期更晚且标识不同的描述文件".into());
         }
     }
@@ -382,6 +411,53 @@ pub(crate) mod tests {
         let entitlements =
             check_renewal(&[&old], &new, &old.certs, "UDID", now, false).unwrap_err();
         assert!(entitlements.to_string().contains("签名权限不一致（extra）"));
+    }
+
+    #[test]
+    fn newest_issuance_wins_without_allowing_an_older_identity_or_privilege_change() {
+        let now = SystemTime::UNIX_EPOCH;
+        let mut plist = sample();
+        plist.insert(
+            "CreationDate".into(),
+            Value::Date(plist::Date::from_xml_format("2026-12-28T00:00:00Z").unwrap()),
+        );
+        let old = parse(&synthetic_cms(&plist)).unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let mut stale = old.clone();
+        stale.created = Some(old.created.unwrap() - hour);
+        stale.date += hour;
+        stale.uuid = "stale".into();
+        stale.entitlements.insert("historical".into(), true.into());
+        let mut fresh = old.clone();
+        fresh.uuid = "new".into();
+        fresh.created = Some(old.created.unwrap() + hour);
+        fresh.date += 2 * hour;
+        for history in [[&old, &stale], [&stale, &old]] {
+            assert_eq!(latest(&history).next().unwrap().uuid, old.uuid);
+            assert!(check_renewal(&history, &fresh, &old.certs, "UDID", now, false).is_ok());
+        }
+        let mut another_signer = stale.clone();
+        another_signer.certs = BTreeSet::from(["still-active".into()]);
+        let mut active = old.certs.clone();
+        active.extend(another_signer.certs.iter().cloned());
+        let err = check_renewal(
+            &[&old, &another_signer],
+            &fresh,
+            &active,
+            "UDID",
+            now,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("签名证书"));
+        fresh.created = stale.created;
+        assert!(check_renewal(&[&old], &fresh, &old.certs, "UDID", now, false).is_err());
+        fresh.created = Some(old.created.unwrap() + hour);
+        fresh.entitlements.insert("extra".into(), true.into());
+        assert!(check_renewal(&[&stale, &old], &fresh, &old.certs, "UDID", now, false).is_err());
+        // Missing issuance time means expiry determines the order for this group.
+        stale.created = None;
+        assert_eq!(latest(&[&old, &stale]).next().unwrap().uuid, stale.uuid);
     }
 
     #[test]

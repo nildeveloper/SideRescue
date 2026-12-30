@@ -37,6 +37,7 @@ pub struct SignOptions<'a> {
     pub certificate_identity: Option<CertificateIdentity>,
     pub embed_private_key: bool,
     pub resource_hashes: Option<&'a ResourceHashes>,
+    pub extension_requests: Option<&'a std::collections::BTreeMap<String, plist::Dictionary>>,
 }
 
 pub struct Sideloader<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> {
@@ -263,6 +264,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             &team,
             progress_callback,
             options.resource_hashes,
+            options.extension_requests,
         )
         .await
         .context("Failed to sign app")?;

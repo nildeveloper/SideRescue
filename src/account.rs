@@ -1,11 +1,10 @@
 //! Apple authentication and developer API; persisted scoped developer session.
 use crate::{
     Result,
-    ipa::{self, ExtensionMode},
+    ipa::{self, ExtensionMode, ProfilePlan},
     profiles,
     session_cache::{self, SessionData},
     storage::{Storage, Workspace},
-    wildcard,
 };
 use apple_codesign_quick::bundle::ResourceHashes;
 use isideload::{
@@ -19,6 +18,7 @@ use isideload::{
         DevicesApi, TeamsApi,
     },
     sideload::{
+        application::Application,
         builder::{
             ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior, SideloaderBuilder,
         },
@@ -31,7 +31,6 @@ use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use rootcause::Report;
 use rsa::{
     RsaPrivateKey,
-    pkcs1::EncodeRsaPublicKey,
     pkcs8::{DecodePrivateKey, EncodePrivateKey},
 };
 use serde::Serialize;
@@ -41,10 +40,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use x509_cert::{
-    Certificate,
-    der::{Decode, Encode},
-};
+use x509_cert::der::Encode;
 use zeroize::Zeroizing;
 
 /// Built-in HTTPS V3 endpoints. SideStore entries checked against
@@ -130,6 +126,9 @@ fn normalize_anisette_url(address: &str) -> Result<String> {
 pub fn safe_error(stage: &str, e: Report) -> Box<dyn std::error::Error + Send + Sync> {
     if let Some(code) = apple_error_code(&e) {
         let hint = match code {
+            7460 => {
+                "开发证书已达上限或有待处理的申请。请在「证书」中刷新，核对团队并导入已有有效证书的 P12。未吊销任何证书。"
+            }
             -20970 => "Apple 未接受登录请求，请核对 Apple ID 后再试。",
             -29004 => "Apple 未通过当前登录环境校验，请检查 Anisette 服务状态。",
             -20209 => "Apple 已限制登录，请先检查 Apple 账户状态。",
@@ -146,6 +145,9 @@ pub fn safe_error(stage: &str, e: Report) -> Box<dyn std::error::Error + Send + 
         }
         match report.downcast_current_context::<SideloadError>()? {
             SideloadError::InvalidBundle(_) => Some("IPA 的应用或扩展结构无效".to_owned()),
+            SideloadError::AmbiguousCertificate => {
+                Some("本地私钥匹配多张有效开发证书，请导入要使用的 P12 指定证书".to_owned())
+            }
             SideloadError::AppIdQuota {
                 required,
                 available,
@@ -293,18 +295,6 @@ pub struct Cert {
     pub status: Option<String>,
     pub active: bool,
 }
-fn active_cert(c: &DevelopmentCertificate) -> bool {
-    c.cert_content.is_some()
-        && c.expiration_date
-            .is_some_and(|d| SystemTime::from(d) > SystemTime::now())
-        && !c.status.as_ref().is_some_and(|s| {
-            let s = s.to_ascii_lowercase();
-            s.contains("revok")
-                || s.contains("invalid")
-                || s.contains("expir")
-                || s.contains("disable")
-        })
-}
 impl From<&DevelopmentCertificate> for Cert {
     fn from(c: &DevelopmentCertificate) -> Self {
         Self {
@@ -316,7 +306,7 @@ impl From<&DevelopmentCertificate> for Cert {
             name: c.name.clone().unwrap_or_default(),
             expires: c.expiration_date.map(|d| d.to_xml_format()),
             status: c.status.clone(),
-            active: active_cert(c),
+            active: c.is_active(),
         }
     }
 }
@@ -349,6 +339,44 @@ pub struct Account {
     pub email: String,
     pub selected: Option<String>,
     server: String,
+}
+
+pub(crate) struct Registration {
+    app: Application,
+    embed_private_key: bool,
+    behavior: ExtensionsBehavior,
+    plan: ProfilePlan,
+}
+
+impl Registration {
+    /// Decide what to register and what to verify together, before any request to Apple.
+    pub fn prepare(
+        staged: &std::path::Path,
+        expected_id: &str,
+        mode: ExtensionMode,
+        embed_private_key: bool,
+    ) -> Result<Self> {
+        let app = ipa::signing_application(staged, mode)?;
+        if embed_private_key
+            && !app
+                .get_special_app()
+                .is_some_and(|app| app.supports_key_embedding())
+        {
+            return Err("此 IPA 不支持写入签名私钥，请取消勾选后签名".into());
+        }
+        let plan = ProfilePlan::prepare(&app, expected_id, mode)?;
+        let behavior = if plan.main_profile {
+            ExtensionsBehavior::ReuseMain
+        } else {
+            ExtensionsBehavior::RegisterAll
+        };
+        Ok(Self {
+            app,
+            embed_private_key,
+            behavior,
+            plan,
+        })
+    }
 }
 
 const P12_SELECTION: &str = "selected_p12_certificate";
@@ -642,7 +670,7 @@ impl Account {
         .map_err(|e| safe_error("List certificates", e))?;
         let active = certs
             .iter()
-            .filter(|c| active_cert(c))
+            .filter(|c| c.is_active())
             .filter_map(|c| {
                 c.cert_content
                     .as_ref()
@@ -671,151 +699,56 @@ impl Account {
         fingerprint: Option<&str>,
     ) -> Result<CertificateIdentity> {
         let team = self.team()?;
-        let public = key.to_public_key().to_pkcs1_der()?;
         let certs = self
             .dev
             .list_ios_certs(&team)
             .await
-            .map_err(|e| safe_error("List certificates", e))?;
-        let mut matches = Vec::new();
-        for c in certs.iter().filter(|c| active_cert(c)) {
-            let Some(raw) = &c.cert_content else { continue };
-            if fingerprint.is_some_and(|fp| fp != profiles::fingerprint(raw.as_ref())) {
-                continue;
-            }
-            let Ok(cert) = Certificate::from_der(raw.as_ref()) else {
-                continue;
-            };
-            if cert
-                .tbs_certificate
-                .subject_public_key_info
-                .subject_public_key
-                .as_bytes()
-                != Some(public.as_bytes())
-            {
-                continue;
-            }
-            let (Some(machine_id), Some(machine_name)) = (&c.machine_id, &c.machine_name) else {
-                continue;
-            };
-            if machine_id.is_empty() || machine_name.is_empty() {
-                continue;
-            }
-            matches.push((machine_id.clone(), machine_name.clone(), cert));
-        }
-        if matches.len() != 1 {
-            return Err(
-                "no unique active iOS development certificate matching this key in selected team"
-                    .into(),
-            );
-        }
-        let (machine_id, machine_name, certificate) = matches.pop().unwrap();
+            .map_err(|e| safe_error("查询开发证书", e))?;
+        let candidates = certs.iter().filter(|c| {
+            fingerprint.is_none_or(|fp| {
+                c.cert_content
+                    .as_ref()
+                    .is_some_and(|raw| profiles::fingerprint(raw.as_ref()) == fp)
+            })
+        });
+        let (cert, certificate) =
+            CertificateIdentity::find_matching(&key.to_public_key(), candidates)
+                .map_err(|e| safe_error("核对开发证书", e))?
+                .ok_or("当前团队没有与该私钥和所选身份匹配的有效开发证书，请核对团队及 P12")?;
         Ok(CertificateIdentity {
-            machine_id,
-            machine_name,
+            machine_id: cert.machine_id.clone().unwrap_or_default(),
+            machine_name: cert.machine_name.clone().unwrap_or_default(),
             private_key: key,
             certificate,
         })
     }
 
-    pub async fn existing_signing_identity(
+    pub async fn signing_identity(
         &mut self,
         storage: &Storage,
+        allow_request: bool,
     ) -> Result<CertificateIdentity> {
         let slot = self.key_slot();
         match pinned_signing_key(storage, &slot)? {
             Some((fingerprint, key)) => self.matching_identity(key, Some(&fingerprint)).await,
+            None if allow_request => {
+                let team = self.team()?;
+                CertificateIdentity::retrieve(
+                    "SideRescue",
+                    &self.email,
+                    &mut self.dev,
+                    &team,
+                    storage,
+                    &MaxCertsBehavior::<isideload::util::callbacks::MaxCertsCallbackBox>::Error,
+                )
+                .await
+                .map_err(|e| safe_error("准备开发证书", e))
+            }
             None => {
                 self.matching_identity(load_signing_key(storage, &slot)?, None)
                     .await
             }
         }
-    }
-
-    pub async fn wildcard_app_ids(&mut self, root_id: &str) -> Result<Vec<AppId>> {
-        let team = self.team()?;
-        let app_ids = self
-            .dev
-            .list_app_ids(&team, None)
-            .await
-            .map_err(|e| safe_error("查询通配 App ID", e))?;
-        let now = SystemTime::now();
-        let mut candidates: Vec<_> = app_ids
-            .app_ids
-            .into_iter()
-            .filter(|app_id| {
-                wildcard::covers(&app_id.identifier, root_id)
-                    && app_id
-                        .expiration_date
-                        .is_none_or(|date| SystemTime::from(date) > now)
-            })
-            .collect();
-        // Prefer the narrowest Apple-issued scope that contains all targets.
-        candidates.sort_by_key(|id| std::cmp::Reverse(id.identifier.len()));
-        Ok(candidates)
-    }
-
-    pub async fn shared_profile(
-        &mut self,
-        storage: &Storage,
-        mut candidates: Vec<AppId>,
-        requirements: wildcard::Requirements,
-        udid: String,
-    ) -> Result<wildcard::Ready> {
-        candidates.retain(|app_id| requirements.covered_by(&app_id.identifier));
-        if candidates.is_empty() {
-            return Err("当前团队没有同时覆盖主 App 和所有扩展的有效通配 App ID".into());
-        }
-        let team = self.team()?;
-        let identity = self
-            .existing_signing_identity(storage)
-            .await
-            .map_err(|error| format!("无法核对当前的开发证书和本地私钥：{error}"))?;
-        let certificate = profiles::fingerprint(&identity.certificate.to_der()?);
-        let mut first_error = None;
-        for candidate in candidates {
-            let profile = match self
-                .dev
-                .download_team_provisioning_profile(&team, &candidate, None)
-                .await
-            {
-                Ok(profile) => profile,
-                Err(error) => {
-                    first_error.get_or_insert_with(|| safe_error("读取 Apple 通配描述文件", error));
-                    continue;
-                }
-            };
-            let raw = profile.encoded_profile.as_ref();
-            let qualified = requirements
-                .qualify(
-                    raw,
-                    &candidate.identifier,
-                    &team.team_id,
-                    &udid,
-                    &certificate,
-                )
-                .and_then(|(proof, expiration)| {
-                    wildcard::certificate_chain(raw, &identity)?;
-                    Ok((proof, expiration))
-                });
-            match qualified {
-                Ok((proof, expiration)) => {
-                    return Ok(wildcard::Ready {
-                        requirements,
-                        raw: raw.to_vec(),
-                        proof,
-                        certificate,
-                        team: team.team_id,
-                        udid,
-                        expiration,
-                    });
-                }
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        Err(first_error.unwrap_or_else(|| "找不到符合条件的 Apple 通配描述文件".into()))
     }
 
     pub async fn import_p12(
@@ -868,7 +801,7 @@ impl Account {
                 "export password must be at least 8 characters and at most 1024 bytes".into(),
             );
         }
-        self.existing_signing_identity(storage)
+        self.signing_identity(storage, false)
             .await?
             .as_p12(password)
             .await
@@ -877,32 +810,20 @@ impl Account {
 
     pub async fn sign(
         &mut self,
-        storage: Storage,
-        bundle: std::path::PathBuf,
+        registration: Registration,
+        identity: CertificateIdentity,
         device: &crate::device::DeviceInfo,
-        embed_private_key: bool,
-        extension_mode: ExtensionMode,
         resource_hashes: &ResourceHashes,
         progress: impl Fn(&str),
-    ) -> Result<(std::path::PathBuf, String)> {
+    ) -> Result<(std::path::PathBuf, String, ProfilePlan)> {
         use isideload::util::callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox};
+        let Registration {
+            app,
+            embed_private_key,
+            behavior,
+            plan,
+        } = registration;
         let team = self.team()?;
-        progress("解析 App 和扩展");
-        let app = ipa::signing_application(&bundle, extension_mode)?;
-        if embed_private_key
-            && !app
-                .get_special_app()
-                .is_some_and(|app| app.supports_key_embedding())
-        {
-            return Err("此 IPA 不支持自签工具私钥兼容模式，请取消该选项后签名".into());
-        }
-        let certificate_identity =
-            if let Some((fp, key)) = pinned_signing_key(&storage, &self.key_slot())? {
-                progress("核对导入的开发证书");
-                Some(self.matching_identity(key, Some(&fp)).await?)
-            } else {
-                None
-            };
         progress("核对设备注册");
         self.dev
             .ensure_device_registered(&team, &device.name, &device.udid, None)
@@ -913,16 +834,11 @@ impl Account {
                 self.dev.clone(),
                 self.email.clone(),
             )
-            .storage(Box::new(storage))
-            .machine_name("SideRescue".into())
             .max_certs_behavior(MaxCertsBehavior::Error)
-            .extensions_behavior(ExtensionsBehaviorSelection::Fixed(
-                ExtensionsBehavior::RegisterAll,
-            ))
+            .extensions_behavior(ExtensionsBehaviorSelection::Fixed(behavior))
             .delete_app_after_install(false)
             .build();
-        let phase = Cell::new("准备开发证书");
-        progress(phase.get());
+        let phase = Cell::new("准备 App ID");
         let (path, _, certificate) = signer
             .sign_app(
                 app,
@@ -942,15 +858,16 @@ impl Account {
                 }),
                 SignOptions {
                     device_udid: Some(&device.udid),
-                    certificate_identity,
+                    certificate_identity: Some(identity),
                     embed_private_key,
                     resource_hashes: Some(resource_hashes),
+                    extension_requests: plan.requests.as_ref(),
                     ..Default::default()
                 },
             )
             .await
             .map_err(|e| safe_error(phase.get(), e))?;
-        Ok((path, profiles::fingerprint(&certificate.to_der()?)))
+        Ok((path, profiles::fingerprint(&certificate.to_der()?), plan))
     }
 }
 
@@ -1000,6 +917,7 @@ pub fn response(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use x509_cert::{Certificate, der::Decode};
 
     pub(crate) async fn fixture_account(ws: &Workspace) -> Account {
         let _ = crate::crypto_provider().install_default();
@@ -1026,6 +944,103 @@ pub(crate) mod tests {
             selected: Some("TEAM".into()),
             email: email.into(),
             server: server.into(),
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_main_profile_request_registers_just_the_parent_with_extensions() {
+        let root = crate::storage::Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = root.0.join("Example.app");
+        ipa::tests::write_extension_fixture(&path);
+        let prepare = |mode| Registration::prepare(&path, "com.example.app.TEAM", mode, false);
+        let regular = prepare(ExtensionMode::default()).unwrap();
+        assert!(matches!(regular.behavior, ExtensionsBehavior::RegisterAll));
+        assert!(!regular.plan.main_profile);
+        let main = prepare(ExtensionMode::MainProfile).unwrap();
+        assert!(matches!(main.behavior, ExtensionsBehavior::ReuseMain));
+        assert!(main.plan.main_profile);
+        assert_eq!(main.plan.requests.unwrap().len(), 1);
+        assert_eq!(main.app.bundle.app_extensions().len(), 1);
+    }
+
+    #[test]
+    fn certificate_reuse_depends_on_active_public_key_not_machine_label() {
+        use isideload::sideload::cert_identity::{APPLE_ROOT, APPLE_WWDR_G3_CERTIFICATE_DER};
+        use rsa::pkcs1::DecodeRsaPublicKey;
+
+        // Use public DER fixtures only. No developer account or signing secrets.
+        let der = Certificate::from_der(APPLE_ROOT).unwrap();
+        let public = rsa::RsaPublicKey::from_pkcs1_der(
+            der.tbs_certificate
+                .subject_public_key_info
+                .subject_public_key
+                .as_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut cert: DevelopmentCertificate =
+            plist::from_value(&plist::Value::Dictionary(plist::Dictionary::new())).unwrap();
+        cert.expiration_date = Some((SystemTime::now() + Duration::from_secs(3600)).into());
+        cert.cert_content = Some(APPLE_ROOT.to_vec().into());
+        let matches = |c: &DevelopmentCertificate| {
+            CertificateIdentity::find_matching(&public, [c])
+                .unwrap()
+                .is_some()
+        };
+        assert!(matches(&cert));
+        cert.machine_name = Some("Another signing tool".into());
+        assert!(matches(&cert));
+        let mut other = cert.clone();
+        other.machine_name = Some("SideRescue".into());
+        other.cert_content = Some(APPLE_WWDR_G3_CERTIFICATE_DER.to_vec().into());
+        assert!(!matches(&other));
+        let err = CertificateIdentity::find_matching(&public, [&cert, &cert]).unwrap_err();
+        assert!(safe_error("准备开发证书", err).to_string().contains("多张"));
+        for status in ["Revoked", "INACTIVE", "Pending"] {
+            cert.status = Some(status.into());
+            assert!(!matches(&cert));
+        }
+        cert.status = None;
+        cert.expiration_date = Some(SystemTime::UNIX_EPOCH.into());
+        assert!(!matches(&cert));
+    }
+
+    #[test]
+    fn certificate_quota_explains_reuse_without_leaking_apple_details() {
+        let error = rootcause::report!(SideloadError::DeveloperError(7460, "private".into()));
+        let message = safe_error("准备开发证书", error.into()).to_string();
+        for expected in ["7460", "上限", "P12", "未吊销"] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert!(!message.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn missing_pinned_or_read_only_signing_key_does_not_fall_back_to_issuing() {
+        let root = crate::storage::Scratch::new(&std::env::temp_dir()).unwrap();
+        let ws = Workspace::open(root.0.clone()).unwrap();
+        let mut account = fixture_account(&ws).await;
+        let storage = ws
+            .account_storage(&account.signing_namespace().unwrap())
+            .unwrap();
+        for allow_request in [false, true] {
+            if allow_request {
+                storage
+                    .store(P12_SELECTION, &profiles::fingerprint(b"missing"))
+                    .unwrap();
+            }
+            let err = account
+                .signing_identity(&storage, allow_request)
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("没有已保存的签名私钥"));
+            assert!(
+                storage
+                    .retrieve_data(&account.key_slot())
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -1196,7 +1211,7 @@ pub(crate) mod tests {
         plist::to_file_xml(scratch.0.join("Info.plist"), &info).unwrap();
         let mut app = Application::new(scratch.0.clone()).unwrap();
         assert_eq!(app.main_app_name().unwrap(), "Fixture");
-        let cert = CertificateIdentity {
+        let mut cert = CertificateIdentity {
             machine_id: "synthetic-test-password".into(),
             machine_name: "Fixture".into(),
             private_key: RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap(),
@@ -1204,6 +1219,14 @@ pub(crate) mod tests {
         };
         assert!(!SignOptions::default().embed_private_key);
         let special = Some(SpecialApp::AltStore);
+        let machine_id = std::mem::take(&mut cert.machine_id);
+        assert!(
+            app.apply_special_app_behavior(&special, "group.fixture", &cert, None, None, true)
+                .await
+                .is_err()
+        );
+        assert!(!scratch.0.join("ALTCertificate.p12").exists());
+        cert.machine_id = machine_id;
         for embed in [false, true] {
             app.apply_special_app_behavior(&special, "group.fixture", &cert, None, None, embed)
                 .await

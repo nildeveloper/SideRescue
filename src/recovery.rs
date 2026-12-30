@@ -1,6 +1,9 @@
 //! Device-scoped records for writes that may outlive the local process.
 use crate::{
-    Result, profiles,
+    Result,
+    device::App,
+    ipa::{ExtensionMode, VerifiedIpa},
+    managed, profiles,
     storage::{Storage, Workspace},
 };
 use isideload::util::storage::SideloadingStorage;
@@ -150,6 +153,94 @@ impl PendingRefresh {
         Ok(RefreshReadback::Complete {
             message: summary + detail,
         })
+    }
+}
+
+// A successful install describes which extension IDs actually need their own
+// profile. Historical profiles may outlive the extension on the device.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct InstallModes(BTreeMap<String, InstalledMode>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstalledMode {
+    team: String,
+    identifier: String,
+    version: String,
+    pub mode: ExtensionMode,
+    extensions: BTreeSet<String>,
+}
+
+impl InstalledMode {
+    pub fn has_extensions(&self) -> bool {
+        !self.extensions.is_empty()
+    }
+
+    pub fn registered(&self) -> impl Iterator<Item = &String> {
+        self.extensions
+            .iter()
+            .filter(|_| matches!(self.mode, ExtensionMode::Separate | ExtensionMode::Custom))
+    }
+}
+
+impl InstallModes {
+    pub fn read(ws: &Workspace, udid: &str) -> Result<Self> {
+        Ok(read_record(&ws.account_storage("install-modes")?, udid)?.unwrap_or_default())
+    }
+
+    pub fn get(&self, app: &App, team: &str) -> Option<&InstalledMode> {
+        self.0.get(&app.id).filter(|saved| {
+            saved.team == team
+                && saved.version == app.version
+                && app
+                    .application_identifier
+                    .as_ref()
+                    .is_none_or(|id| id == &saved.identifier)
+        })
+    }
+
+    pub fn record(
+        ws: &Workspace,
+        udid: &str,
+        apps: &[App],
+        id: &str,
+        mode: ExtensionMode,
+        verified: &VerifiedIpa,
+    ) -> Result<()> {
+        let main = verified
+            .profiles
+            .iter()
+            .find(|p| p.bundle_id == id)
+            .ok_or("缺少主描述文件，无法记录安装模式")?;
+        let identifier = main
+            .entitlements
+            .get("application-identifier")
+            .and_then(plist::Value::as_string)
+            .ok_or("缺少应用签名标识，无法记录安装模式")?;
+        let app = apps
+            .iter()
+            .find(|a| {
+                managed::matches_main(a, main)
+                    && a.application_identifier
+                        .as_deref()
+                        .is_none_or(|value| value == identifier)
+            })
+            .ok_or("设备读回的 App 身份不匹配，未更新安装模式")?;
+        let mut modes = Self::read(ws, udid)?;
+        modes.0.insert(
+            id.into(),
+            InstalledMode {
+                team: main.team.clone(),
+                identifier: identifier.into(),
+                version: app.version.clone(),
+                mode,
+                extensions: verified.extensions.clone(),
+            },
+        );
+        ws.account_storage("install-modes")?
+            .store_data(udid, &serde_json::to_vec(&modes)?)
+            .map_err(|_| "无法保存安装模式，续签前请核对扩展清单".into())
     }
 }
 

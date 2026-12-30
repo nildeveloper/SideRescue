@@ -14,6 +14,7 @@ use rustls::{
 };
 use serde::Serialize;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -342,7 +343,99 @@ pub struct App {
     pub application_identifier: Option<String>,
     #[serde(skip)]
     pub access_groups: Option<DataAccessGroups>,
+    #[serde(skip)]
+    pub plugins: PluginSignatures,
 }
+
+// A plug-in's signed application-identifier identifies its provisioning scope.
+// It cannot identify the UUID of the profile iOS currently uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PluginSignatures {
+    #[default]
+    Unavailable,
+    Empty,
+    Incomplete,
+    Known {
+        shared: usize,
+        independent: BTreeSet<String>,
+    },
+}
+
+const PLUGIN_KEYS: [&str; 2] = ["PluginKitPlugins", "PlugInKitPlugins"];
+
+fn plugin_records(app: &Dictionary) -> Option<&Value> {
+    PLUGIN_KEYS.iter().find_map(|key| app.get(key))
+}
+
+impl App {
+    fn read_plugins(&self, records: &Value) -> PluginSignatures {
+        self.parse_plugins(records)
+            .unwrap_or(PluginSignatures::Incomplete)
+    }
+
+    fn parse_plugins(&self, records: &Value) -> Option<PluginSignatures> {
+        let entries: Vec<_> = match records {
+            Value::Array(list) => list.iter().map(|v| (None, v)).collect(),
+            Value::Dictionary(map) => map.iter().map(|(k, v)| (Some(k.as_str()), v)).collect(),
+            _ => return None,
+        };
+        if entries.is_empty() {
+            return Some(PluginSignatures::Empty);
+        }
+        let parent = self.application_identifier.as_deref()?;
+        let (prefix, id) = parent.split_once('.')?;
+        let team = self.team.as_deref()?;
+        if id != self.id || prefix.is_empty() || prefix.contains('*') {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        let mut independent = BTreeSet::new();
+        // A partially decoded list must not silently omit other targets.
+        for (key, value) in entries {
+            let plugin = value.as_dictionary()?;
+            let info = plugin.get("InfoPlist").and_then(Value::as_dictionary);
+            let child = match plugin
+                .get("CFBundleIdentifier")
+                .or_else(|| info?.get("CFBundleIdentifier"))
+            {
+                Some(id) => id.as_string()?,
+                None => key?,
+            };
+            let claims = plugin
+                .get("Entitlements")
+                .or_else(|| plugin.get("entitlements"))?
+                .as_dictionary()?;
+            let signed = claims.get("application-identifier")?.as_string()?;
+            let teams = [
+                plugin.get("TeamIdentifier"),
+                claims.get("com.apple.developer.team-identifier"),
+            ];
+            if !child
+                .strip_prefix(id)
+                .is_some_and(|s| s.starts_with('.') && s.len() > 1)
+                || child.contains('*')
+                || !seen.insert(child)
+                || teams
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v.as_string() != Some(team))
+            {
+                return None;
+            }
+            if signed != parent {
+                if signed.split_once('.') != Some((prefix, child)) {
+                    return None;
+                }
+                independent.insert(child.to_owned());
+            }
+        }
+        Some(PluginSignatures::Known {
+            shared: seen.len() - independent.len(),
+            independent,
+        })
+    }
+}
+
 pub struct Session {
     socket: Socket,
     pairing: Pairing,
@@ -543,37 +636,50 @@ impl Session {
         // The caller verifies the entire acknowledged batch with one CopyAll.
         Ok(())
     }
-    pub async fn apps(&mut self) -> Result<Vec<App>> {
+    async fn lookup_apps(&mut self, attributes: &[&str]) -> Result<Dictionary> {
         let mut socket = self.service("com.apple.mobile.installation_proxy").await?;
-        let mut options = dict(&[("ApplicationType", "User")]);
-        options.insert(
-            "ReturnAttributes".into(),
-            Value::Array(
-                [
-                    "CFBundleIdentifier",
-                    "CFBundleDisplayName",
-                    "CFBundleName",
-                    "CFBundleShortVersionString",
-                    "TeamIdentifier",
-                    "Entitlements",
-                ]
-                .into_iter()
-                .map(|s| Value::String(s.into()))
-                .collect(),
-            ),
-        );
-        let mut req = dict(&[("Command", "Lookup")]);
-        req.insert("ClientOptions".into(), Value::Dictionary(options));
-        let d = self
+        let req = app_request("Lookup", attributes);
+        let mut d = self
             .hb
             .guard(bounded("Lookup apps", exchange(&mut socket, req)))
             .await?;
-        let apps = d
-            .get("LookupResult")
-            .and_then(Value::as_dictionary)
-            .ok_or("missing app inventory")?;
+        match d.remove("LookupResult") {
+            Some(Value::Dictionary(apps)) => Ok(apps),
+            _ => Err("missing app inventory".into()),
+        }
+    }
+
+    pub(crate) async fn is_installed(&mut self, id: &str) -> Result<bool> {
+        let apps = self.lookup_apps(&["CFBundleIdentifier"]).await?;
+        Ok(apps.keys().any(|key| key.eq_ignore_ascii_case(id)))
+    }
+
+    pub async fn apps(&mut self) -> Result<Vec<App>> {
+        self.app_inventory(false).await
+    }
+
+    async fn app_inventory(&mut self, plugins: bool) -> Result<Vec<App>> {
+        let mut attributes = vec![
+            "CFBundleIdentifier",
+            "CFBundleDisplayName",
+            "CFBundleName",
+            "CFBundleShortVersionString",
+            "TeamIdentifier",
+            "Entitlements",
+        ];
+        if plugins {
+            attributes.extend(PLUGIN_KEYS);
+        }
+        let apps = match self.lookup_apps(&attributes).await {
+            Err(_) if plugins => {
+                // Retry the original field set if the device rejects optional attributes.
+                attributes.truncate(attributes.len() - PLUGIN_KEYS.len());
+                self.lookup_apps(&attributes).await?
+            }
+            result => result?,
+        };
         let mut result = Vec::new();
-        for (id, v) in apps {
+        for (id, v) in &apps {
             let Some(a) = v.as_dictionary() else { continue };
             let name = a
                 .get("CFBundleDisplayName")
@@ -594,7 +700,7 @@ impl Session {
                         .and_then(Value::as_string)
                 })
                 .map(str::to_owned);
-            result.push(App {
+            let mut app = App {
                 id: id.clone(),
                 name: name.into(),
                 version: version.into(),
@@ -607,11 +713,66 @@ impl Session {
                     .and_then(Value::as_string)
                     .map(str::to_owned),
                 access_groups: entitlements.and_then(|e| DataAccessGroups::read(e).ok()),
-            });
+                plugins: PluginSignatures::Unavailable,
+            };
+            if let Some(records) = plugin_records(a) {
+                app.plugins = app.read_plugins(records);
+            }
+            result.push(app);
         }
         result.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(result)
     }
+    // Try Browse as an optional second source. Never add or remove apps from Lookup.
+    async fn browse_plugins(&mut self, apps: &mut [App]) -> Result<()> {
+        let mut socket = self.service("com.apple.mobile.installation_proxy").await?;
+        let entries = self
+            .hb
+            .guard(bounded(
+                "Browse extensions",
+                read_plugin_pages(&mut socket, apps),
+            ))
+            .await?;
+        for app in apps {
+            if let Some(plugins) = entries.get(&app.id)
+                && app.development != Some(false)
+                && !matches!(app.plugins, PluginSignatures::Known { .. })
+                && (matches!(plugins, PluginSignatures::Known { .. })
+                    || app.plugins == PluginSignatures::Unavailable)
+            {
+                app.plugins = plugins.clone();
+            }
+        }
+        Ok(())
+    }
+
+    async fn supplement_plugins(&mut self, apps: &mut [App]) {
+        if apps.iter().any(|a| {
+            a.development == Some(true)
+                && a.application_identifier.is_some()
+                && !matches!(a.plugins, PluginSignatures::Known { .. })
+        }) {
+            // Query once per inventory, never once per application.
+            let _ = self.browse_plugins(apps).await;
+        }
+    }
+
+    pub(crate) async fn installed_target(&mut self, id: &str) -> Result<Option<App>> {
+        let mut apps = self.app_inventory(true).await?;
+        apps.retain(|app| app.id.eq_ignore_ascii_case(id));
+        if apps.iter().any(|app| app.id != id) {
+            return Err("设备上存在仅大小写不同的 Bundle ID，拒绝覆盖安装".into());
+        }
+        self.supplement_plugins(&mut apps).await;
+        Ok(apps.pop())
+    }
+
+    pub async fn renewal_apps(&mut self) -> Result<Vec<App>> {
+        let mut apps = self.app_inventory(true).await?;
+        self.supplement_plugins(&mut apps).await;
+        Ok(apps)
+    }
+
     pub async fn finish(mut self) -> Result<()> {
         // The initial Marco/Polo is required before opening other services.
         // Do not wait for another heartbeat interval just to close a session.
@@ -634,6 +795,7 @@ impl Session {
         &mut self,
         archive: &PackedIpa,
         expected_id: &str,
+        new_install_only: bool,
         nonce: &str,
         on_request: impl FnOnce(),
         mut progress: impl FnMut(String),
@@ -701,6 +863,13 @@ impl Session {
                 Ok(())
             })
             .await?;
+        if new_install_only {
+            // An installation outside SideRescue may have finished during a long upload.
+            progress("上传完成，正在确认目标 App 仍未安装…".into());
+            if self.is_installed(expected_id).await? {
+                return Err("上传期间目标 App 已安装，已停止以避免覆盖。请重新核对设备清单".into());
+            }
+        }
         progress("上传完成，正在连接安装服务…".into());
         let mut proxy = self.service("com.apple.mobile.installation_proxy").await?;
         progress("请求安装，期间请勿退出".into());
@@ -737,7 +906,7 @@ impl Session {
         let staging_cleared = remove_staging(&mut afc, remote).await.is_ok();
         drop(afc);
         let apps = self
-            .apps()
+            .renewal_apps()
             .await
             .map_err(|e| format!("安装已返回完成，但应用清单读回失败，请刷新清单：{e}"))?;
         if !apps.iter().any(|a| a.id == expected_id) {
@@ -751,6 +920,66 @@ impl Session {
         let socket = self.service("com.apple.afc").await?;
         let mut afc = AfcClient::new(Idevice::new(socket, "SideRescue"));
         self.hb.guard(remove_staging(&mut afc, remote)).await
+    }
+}
+
+fn app_request(command: &str, attributes: &[&str]) -> Dictionary {
+    let mut options = dict(&[("ApplicationType", "User")]);
+    options.insert(
+        "ReturnAttributes".into(),
+        Value::Array(
+            attributes
+                .iter()
+                .map(|s| Value::String((*s).into()))
+                .collect(),
+        ),
+    );
+    let mut request = dict(&[("Command", command)]);
+    request.insert("ClientOptions".into(), Value::Dictionary(options));
+    request
+}
+
+async fn read_plugin_pages(
+    socket: &mut Socket,
+    apps: &[App],
+) -> Result<BTreeMap<String, PluginSignatures>> {
+    let attrs = ["CFBundleIdentifier", PLUGIN_KEYS[0], PLUGIN_KEYS[1]];
+    send(socket, app_request("Browse", &attrs)).await?;
+    let known: BTreeMap<_, _> = apps.iter().map(|a| (a.id.as_str(), a)).collect();
+    let mut plugins = BTreeMap::new();
+    loop {
+        let mut response = receive(socket).await?;
+        let done = response.get("Status").and_then(Value::as_string) == Some("Complete");
+        match response.remove("CurrentList") {
+            Some(Value::Array(list)) => {
+                for value in list {
+                    let Some(item) = value.as_dictionary() else {
+                        continue;
+                    };
+                    let Some(records) = plugin_records(item) else {
+                        continue;
+                    };
+                    let Some(app) = item
+                        .get("CFBundleIdentifier")
+                        .and_then(Value::as_string)
+                        .and_then(|id| known.get(id))
+                    else {
+                        continue;
+                    };
+                    if plugins
+                        .insert(app.id.clone(), app.read_plugins(records))
+                        .is_some()
+                    {
+                        return Err("重复的扩展信息".into());
+                    }
+                }
+            }
+            None if done => {}
+            _ => return Err("缺少扩展信息列表".into()),
+        }
+        if done {
+            return Ok(plugins);
+        }
     }
 }
 
@@ -781,13 +1010,57 @@ fn status_zero(d: &Dictionary) -> Result<()> {
         Err("misagent did not return Status=0".into())
     }
 }
+fn plugin_counts(apps: &[App]) -> String {
+    let (mut absent, mut empty, mut partial, mut complete, mut shared, mut independent) =
+        (0, 0, 0, 0, 0, 0);
+    for app in apps {
+        match &app.plugins {
+            PluginSignatures::Unavailable => absent += 1,
+            PluginSignatures::Empty => empty += 1,
+            PluginSignatures::Incomplete => partial += 1,
+            PluginSignatures::Known {
+                shared: n,
+                independent: ids,
+            } => {
+                complete += 1;
+                shared += n;
+                independent += ids.len();
+            }
+        }
+    }
+    format!(
+        "apps={} unavailable={absent} empty={empty} incomplete={partial} identified_apps={complete} shared_extensions={shared} independent_extensions={independent}",
+        apps.len()
+    )
+}
+
 pub async fn inspect(path: PathBuf, command: &str) -> Result<()> {
+    if !path.try_exists()? {
+        return Err("未找到配对文件，请先在 Web 导入配对文件或指定已有文件路径".into());
+    }
     let mut session = Session::open(&path).await?;
     println!(
         "[PASS] Paired Lockdown TLS and Heartbeat; iOS {}",
         session.info.version
     );
     let result = match command {
+        "extensions" => {
+            let mut apps = session.app_inventory(true).await?;
+            println!("Lookup {}", plugin_counts(&apps));
+            if session.browse_plugins(&mut apps).await.is_ok() {
+                println!("Lookup + Browse {}", plugin_counts(&apps));
+            } else {
+                println!("[WARN] Browse 未完整返回，保留 Lookup 结果");
+            }
+            if apps
+                .iter()
+                .any(|a| matches!(a.plugins, PluginSignatures::Known { .. }))
+            {
+                "EXTENSION_IDENTITIES_OBSERVED"
+            } else {
+                "NO_EXTENSION_IDENTITIES_OBSERVED"
+            }
+        }
         "profiles" => {
             let raw = session.raw_profiles().await?;
             let (parsed, failed) = profiles::parse_all(&raw);
@@ -910,9 +1183,12 @@ mod usb_validation {
         );
         let mut session = Session::open(&path).await.expect("paired session");
         println!("[PASS] Lockdown + Heartbeat; iOS {}", session.info.version);
-        let apps = session.apps().await.expect("installation_proxy inventory");
+        let apps = session
+            .renewal_apps()
+            .await
+            .expect("installation_proxy inventory");
         assert!(!apps.is_empty(), "expected nonempty app inventory");
-        println!("[PASS] Lookup: {} applications", apps.len());
+        println!("[PASS] {}", plugin_counts(&apps));
         let raw = session.raw_profiles().await.expect("misagent inventory");
         let (parsed, failed) = profiles::parse_all(&raw);
         println!(
@@ -929,6 +1205,136 @@ mod usb_validation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn installed_parent() -> App {
+        App {
+            id: "org.example.app".into(),
+            name: "private-name".into(),
+            version: "1".into(),
+            team: Some("TEAM".into()),
+            development: Some(true),
+            application_identifier: Some("PREFIX.org.example.app".into()),
+            access_groups: None,
+            plugins: Default::default(),
+        }
+    }
+
+    fn plugin(child: &str, signed: &str) -> Value {
+        let mut p = dict(&[("CFBundleIdentifier", child)]);
+        p.insert(
+            "Entitlements".into(),
+            Value::Dictionary(dict(&[
+                ("application-identifier", signed),
+                ("com.apple.developer.team-identifier", "TEAM"),
+            ])),
+        );
+        Value::Dictionary(p)
+    }
+
+    #[test]
+    fn reads_plugin_identity_from_arrays_and_maps_without_guessing_incomplete_entries() {
+        let mut app = installed_parent();
+        let widget = plugin("org.example.app.widget", "PREFIX.org.example.app");
+        let share = plugin("org.example.app.share", "PREFIX.org.example.app.share");
+        app.plugins = app.read_plugins(&Value::Array(vec![widget.clone(), share]));
+        assert_eq!(
+            app.plugins,
+            PluginSignatures::Known {
+                shared: 1,
+                independent: BTreeSet::from(["org.example.app.share".into()])
+            }
+        );
+        let summary = plugin_counts(std::slice::from_ref(&app));
+        assert!(summary.contains("identified_apps=1 shared_extensions=1 independent_extensions=1"));
+        assert!(!summary.contains("org.example") && !summary.contains("private-name"));
+        let claims = dict(&[("application-identifier", "PREFIX.org.example.app.widget")]);
+        let raw = Value::Dictionary(Dictionary::from_iter([(
+            "org.example.app.widget",
+            Value::Dictionary(Dictionary::from_iter([(
+                "entitlements",
+                Value::Dictionary(claims),
+            )])),
+        )]));
+        assert_eq!(
+            app.read_plugins(&raw),
+            PluginSignatures::Known {
+                shared: 0,
+                independent: BTreeSet::from(["org.example.app.widget".into()])
+            }
+        );
+        assert_eq!(
+            app.read_plugins(&Value::Array(vec![])),
+            PluginSignatures::Empty
+        );
+        for invalid in [
+            Value::Dictionary(dict(&[("CFBundleIdentifier", "org.example.app.other")])),
+            plugin("org.example.app.share", "BAD.org.example.app.share"),
+            plugin("org.example.app.share", "PREFIX.org.example.app.other"),
+            plugin("org.example.app2.share", "PREFIX.org.example.app"),
+            widget.clone(),
+        ] {
+            assert_eq!(
+                app.read_plugins(&Value::Array(vec![widget.clone(), invalid])),
+                PluginSignatures::Incomplete
+            );
+        }
+        app.team = Some("FOREIGN".into());
+        assert_eq!(
+            app.read_plugins(&Value::Array(vec![widget])),
+            PluginSignatures::Incomplete
+        );
+    }
+
+    #[tokio::test]
+    async fn browse_enriches_only_lookup_apps_and_requires_the_last_page() {
+        for complete in [true, false] {
+            let apps = [installed_parent()];
+            let (client, server) = tokio::io::duplex(8192);
+            let mut client: Socket = Box::new(client);
+            let mut server: Socket = Box::new(server);
+            let (_, result) = tokio::join!(
+                async move {
+                    let req = receive(&mut server).await.unwrap();
+                    assert_eq!(text(&req, "Command").unwrap(), "Browse");
+                    for id in ["unknown", "org.example.app"] {
+                        let mut app = dict(&[("CFBundleIdentifier", id)]);
+                        app.insert(
+                            "PlugInKitPlugins".into(),
+                            Value::Array(vec![plugin(
+                                "org.example.app.widget",
+                                "PREFIX.org.example.app",
+                            )]),
+                        );
+                        let mut page = dict(&[("Status", "BrowsingApplications")]);
+                        page.insert(
+                            "CurrentList".into(),
+                            Value::Array(vec![Value::Dictionary(app)]),
+                        );
+                        send(&mut server, page).await.unwrap();
+                    }
+                    if complete {
+                        send(&mut server, dict(&[("Status", "Complete")]))
+                            .await
+                            .unwrap();
+                    }
+                },
+                read_plugin_pages(&mut client, &apps)
+            );
+            if complete {
+                let plugins = result.unwrap();
+                assert_eq!(plugins.len(), 1);
+                assert_eq!(
+                    plugins["org.example.app"],
+                    PluginSignatures::Known {
+                        shared: 1,
+                        independent: BTreeSet::new()
+                    }
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
     #[test]
     fn staging_cleanup_paths_use_owned_nonces() {
         let nonce = "a".repeat(64);

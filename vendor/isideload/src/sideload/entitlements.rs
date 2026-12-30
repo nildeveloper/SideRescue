@@ -101,7 +101,98 @@ fn permits_group(rule: &str, group: &str) -> bool {
             }))
 }
 
-pub(super) fn for_signing(
+/// Limit the extension to its original requests under the selected profile.
+pub fn for_extension(
+    profile: &Dictionary,
+    requested: &Dictionary,
+) -> Result<Dictionary, DataAccessGroupError> {
+    let (identity, prefix) = profile
+        .get("application-identifier")
+        .and_then(Value::as_string)
+        .filter(|id| !id.contains('*'))
+        .and_then(|id| {
+            id.split_once('.')
+                .filter(|(prefix, bundle)| !prefix.is_empty() && !bundle.is_empty())
+                .map(|(prefix, _)| (id, prefix))
+        })
+        .ok_or(DataAccessGroupError::MissingConcreteAppId)?;
+    let team = profile
+        .get("com.apple.developer.team-identifier")
+        .and_then(Value::as_string)
+        .unwrap_or(prefix);
+    let allowed = DataAccessGroups::read(profile)?;
+    let original = DataAccessGroups::read(requested)?;
+    let mut result = Dictionary::new();
+    for (key, value) in profile {
+        let claim = match key.as_str() {
+            KEYCHAIN_GROUPS | APP_GROUPS => continue,
+            "application-identifier" | "com.apple.developer.team-identifier" | "get-task-allow" => {
+                value.clone()
+            }
+            _ => match (requested.get(key), value) {
+                (Some(Value::Array(wanted)), Value::Array(allowed)) => {
+                    let names: Vec<_> = wanted
+                        .iter()
+                        .filter(|v| allowed.contains(v))
+                        .cloned()
+                        .collect();
+                    if names.is_empty() {
+                        continue;
+                    }
+                    Value::Array(names)
+                }
+                (Some(original), _) if original == value => value.clone(),
+                (Some(Value::String(_)), Value::String(_)) if key == "aps-environment" => {
+                    value.clone()
+                }
+                _ => continue,
+            },
+        };
+        result.insert(key.clone(), claim);
+    }
+    // Keep the original ordering (the first group is the default), using only the new prefix.
+    let mut keychain = Vec::new();
+    for group in original.keychain {
+        let Some((source, suffix)) = group.split_once('.') else {
+            return Err(DataAccessGroupError::InvalidGroupList(KEYCHAIN_GROUPS));
+        };
+        if source.is_empty() || suffix.is_empty() {
+            return Err(DataAccessGroupError::InvalidGroupList(KEYCHAIN_GROUPS));
+        }
+        let name = if group == "com.apple.token" {
+            group
+        } else if suffix == "*" {
+            identity.to_owned()
+        } else {
+            format!("{prefix}.{suffix}")
+        };
+        if !keychain.contains(&name) {
+            keychain.push(name);
+        }
+    }
+    let groups: Vec<_> = allowed
+        .app_groups
+        .into_iter()
+        .filter(|group| {
+            original
+                .app_groups
+                .iter()
+                .any(|old| group == old || *group == format!("{old}.{team}"))
+        })
+        .collect();
+    for (key, names) in [(KEYCHAIN_GROUPS, keychain), (APP_GROUPS, groups)] {
+        if !names.is_empty() {
+            result.insert(
+                key.into(),
+                Value::Array(names.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    DataAccessGroups::read(&result)?.verify_profile(profile)?;
+    Ok(result)
+}
+
+pub fn for_signing(
     profile: &Dictionary,
     shared_keychain: Option<&[String]>,
 ) -> Result<Dictionary, DataAccessGroupError> {

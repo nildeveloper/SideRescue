@@ -26,6 +26,7 @@ pub async fn sign<F, Fut>(
     team: &DeveloperTeam,
     progress_callback: Option<F>,
     resource_hashes: Option<&ResourceHashes>,
+    extension_requests: Option<&BTreeMap<String, plist::Dictionary>>,
 ) -> Result<(), Report>
 where
     F: Fn(f32) -> Fut,
@@ -79,11 +80,17 @@ where
             let shared = shared_keychain
                 .as_deref()
                 .filter(|_| Some(bundle_id) == live_process);
-            Ok((
-                bundle_id.clone(),
-                entitlements::for_signing(profile.entitlements(), shared)
-                    .map_err(|error| report!(error))?,
-            ))
+            let claims = match extension_requests {
+                Some(requests) if shared.is_none() => {
+                    let requested = requests
+                        .get(bundle_id)
+                        .ok_or_else(|| report!("Missing original extension entitlements"))?;
+                    entitlements::for_extension(profile.entitlements(), requested)
+                }
+                _ => entitlements::for_signing(profile.entitlements(), shared),
+            }
+            .map_err(|error| report!(error))?;
+            Ok((bundle_id.clone(), claims))
         })
         .collect::<Result<_, Report>>()?;
 

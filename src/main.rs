@@ -9,12 +9,11 @@ mod recovery;
 mod session_cache;
 mod storage;
 mod web;
-mod wildcard;
 
 use std::{error::Error, path::PathBuf, process::ExitCode, time::Duration};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const HELP: &str = "SideRescue — Pocket Distro signing manager\n\
-Usage:\n  siderescue [serve] [--state-dir PATH]\n  siderescue refresh [--all | --app BUNDLE_ID ...] [--timeout SECONDS] [--state-dir PATH]\n  siderescue doctor\n  siderescue probe\n  siderescue device <pairing-file>\n  siderescue profiles <pairing-file>\n  siderescue apps <pairing-file>\n\
+Usage:\n  siderescue [serve] [--state-dir PATH]\n  siderescue refresh [--all | --app BUNDLE_ID ...] [--timeout SECONDS] [--state-dir PATH]\n  siderescue doctor\n  siderescue probe\n  siderescue device <pairing-file>\n  siderescue profiles <pairing-file>\n  siderescue apps <pairing-file>\n  siderescue extensions [pairing-file]\n\
 GUI listens only on 127.0.0.1:8765; open the private URL printed by the server.\nDevice commands use LocalDevVPN 10.7.0.1:62078.";
 
 // Use a single rustls/ring provider on the ARM64 Linux host.
@@ -83,7 +82,14 @@ async fn run() -> Result<()> {
         ("--help" | "-h", 1) => println!("{HELP}"),
         ("doctor", 1) => doctor().await?,
         ("probe", 1) => device::probe().await?,
-        ("device" | "profiles" | "apps", 2) => {
+        ("extensions", 1) => {
+            device::inspect(
+                storage::Workspace::default_path()?.join("pairing.plist"),
+                command,
+            )
+            .await?
+        }
+        ("device" | "profiles" | "apps" | "extensions", 2) => {
             device::inspect(PathBuf::from(&args[1]), command).await?
         }
         ("refresh", _) => refresh_command(&args[1..]).await?,

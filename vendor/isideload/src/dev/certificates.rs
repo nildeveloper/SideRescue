@@ -25,6 +25,24 @@ pub struct DevelopmentCertificate {
     pub expiration_date: Option<Date>,
 }
 
+impl DevelopmentCertificate {
+    pub fn is_active(&self) -> bool {
+        use std::time::SystemTime;
+        self.cert_content.is_some()
+            && self
+                .expiration_date
+                .is_some_and(|d| SystemTime::from(d) > SystemTime::now())
+            && !self.status.as_ref().is_some_and(|status| {
+                let status = status.to_ascii_lowercase();
+                [
+                    "revok", "invalid", "inactive", "expir", "disable", "pending",
+                ]
+                .iter()
+                .any(|s| status.contains(s))
+            })
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CertificateType {

@@ -22,6 +22,9 @@ pub enum SideloadError {
     #[error("Developer error {0}: {1}")]
     DeveloperError(i64, String),
 
+    #[error("More than one active development certificate matches the signing key")]
+    AmbiguousCertificate,
+
     #[error("Anisette returned HTTP {0}")]
     AnisetteHttp(u16),
 

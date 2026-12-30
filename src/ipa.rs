@@ -1,13 +1,16 @@
 //! IPA signing input and packing with bounded reads from the original archive.
 use crate::{
     Result,
-    device::{App, Session},
+    device::{App, PluginSignatures, Session},
     macho_entitlements, managed, profiles,
+    recovery::InstallModes,
     storage::Workspace,
-    wildcard,
 };
 use apple_codesign_quick::bundle::ResourceHashes;
-use isideload::sideload::{application::Application, entitlements::DataAccessGroups};
+use isideload::sideload::{
+    application::{Application, SpecialApp},
+    entitlements::{self, DataAccessGroups},
+};
 use plist::{Dictionary, Value};
 use ring::digest::{Context, Digest, SHA256};
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,7 @@ pub struct Archive {
     zip: ZipArchive<ZipReader>,
     entries: Vec<ArchiveEntry>,
     app: PathBuf,
+    staged: BTreeSet<usize>,
 }
 
 struct ArchiveEntry {
@@ -80,6 +84,22 @@ impl ArchiveEntry {
             || matches!(name, Some("Frameworks" | "PlugIns" | "Extensions" | "_CodeSignature"))
                 && self.in_signing_bundle()
     }
+
+    fn skip_before_signing(&self, keep: Option<&BTreeSet<PathBuf>>) -> bool {
+        if self.size.is_some()
+            && (self.relative == Path::new("embedded.mobileprovision")
+                || self.relative == Path::new("_CodeSignature/CodeResources"))
+        {
+            return true;
+        }
+        // Test complete directory components. A resource named "*.appex" isn't a bundle.
+        keep.is_some_and(|kept| {
+            self.relative
+                .ancestors()
+                .skip(usize::from(self.size.is_some()))
+                .any(|dir| dir.extension().is_some_and(|ext| ext == "appex") && !kept.contains(dir))
+        })
+    }
 }
 
 pub(crate) struct PackedIpa {
@@ -88,16 +108,22 @@ pub(crate) struct PackedIpa {
     pub digest: Digest,
 }
 
-struct DigestReader<R> {
-    reader: R,
+struct PackageWriter {
+    file: fs::File,
     digest: Context,
+    size: u64,
 }
 
-impl<R: Read> Read for DigestReader<R> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let count = self.reader.read(output)?;
-        self.digest.update(&output[..count]);
+impl Write for PackageWriter {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        let count = self.file.write(input)?;
+        self.digest.update(&input[..count]);
+        self.size += count as u64;
         Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -195,12 +221,13 @@ impl Seek for ZipReader {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionMode {
     #[default]
     Separate,
-    Shared,
+    MainProfile,
+    Custom,
     Remove,
 }
 
@@ -209,7 +236,61 @@ pub struct IpaInfo {
     pub bundle_id: String,
     pub name: String,
     pub version: String,
-    pub extensions: usize,
+    pub extensions: Vec<ExtensionInfo>,
+    pub supports_key_embedding: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_profile_blocker: Option<&'static str>,
+}
+
+const SPECIAL_PROFILE: &str = "此工具依赖专用签名配置，请使用各自注册";
+const DIRECT_PLUGINS_ONLY: &str = "目前只能保留主 App 的 PlugIns 目录下的直接扩展";
+
+#[derive(Clone, Serialize)]
+pub struct ExtensionInfo {
+    pub bundle_id: String,
+    pub name: String,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+impl IpaInfo {
+    // Only paths discovered in the validated ZIP may be retained. Never accept a client path.
+    pub fn selection(
+        &self,
+        mode: ExtensionMode,
+        keep: Option<&[String]>,
+    ) -> Result<Option<BTreeSet<PathBuf>>> {
+        if mode == ExtensionMode::MainProfile
+            && let Some(reason) = self.main_profile_blocker
+        {
+            return Err(reason.into());
+        }
+        match (mode, keep) {
+            (ExtensionMode::Custom, Some(ids)) if !ids.is_empty() => {
+                let requested: BTreeSet<_> = ids.iter().collect();
+                let paths: BTreeSet<_> = self
+                    .extensions
+                    .iter()
+                    .filter(|ext| requested.contains(&ext.bundle_id))
+                    .map(|ext| ext.path.clone())
+                    .collect();
+                if requested.len() != ids.len() || paths.len() != ids.len() {
+                    return Err("扩展选择重复或已变化，请重新选择".into());
+                }
+                if paths
+                    .iter()
+                    .any(|p| p.parent() != Some(Path::new("PlugIns")))
+                {
+                    return Err(DIRECT_PLUGINS_ONLY.into());
+                }
+                Ok(Some(paths))
+            }
+            (ExtensionMode::Custom, _) => Err("请勾选要保留的扩展，或选择移除全部扩展".into()),
+            (_, Some(_)) => Err("只有自定义模式可指定保留的扩展".into()),
+            (ExtensionMode::Remove, None) => Ok(Some(BTreeSet::new())),
+            _ => Ok(None),
+        }
+    }
 }
 pub(crate) fn bundle_identifier(d: &Dictionary) -> Result<&str> {
     let id = d
@@ -228,7 +309,7 @@ pub(crate) fn bundle_identifier(d: &Dictionary) -> Result<&str> {
     Ok(id)
 }
 
-fn info(d: &Dictionary, extensions: usize) -> Result<IpaInfo> {
+fn info(d: &Dictionary) -> Result<IpaInfo> {
     let id = bundle_identifier(d)?;
     let get = |k: &str| {
         d.get(k)
@@ -245,7 +326,9 @@ fn info(d: &Dictionary, extensions: usize) -> Result<IpaInfo> {
         bundle_id: id.into(),
         name: name.into(),
         version: get("CFBundleShortVersionString"),
-        extensions,
+        extensions: Vec::new(),
+        supports_key_embedding: false,
+        main_profile_blocker: None,
     })
 }
 fn is_main_info(path: &Path) -> bool {
@@ -311,7 +394,6 @@ pub fn inspect(path: &Path) -> Result<(Archive, IpaInfo)> {
     }
     let mut entries = Vec::new();
     let mut main = None;
-    let mut extensions = 0;
     let mut total = 0u64;
     let mut names = BTreeSet::new();
     for i in 0..zip.len() {
@@ -328,12 +410,6 @@ pub fn inspect(path: &Path) -> Result<(Archive, IpaInfo)> {
                 i,
                 p.parent().ok_or("missing main app directory")?.to_owned(),
             ));
-        } else if p.file_name().is_some_and(|n| n == "Info.plist")
-            && p.parent()
-                .and_then(Path::extension)
-                .is_some_and(|e| e == "appex")
-        {
-            extensions += 1;
         }
         entries.push(ArchiveEntry {
             index: i,
@@ -346,14 +422,17 @@ pub fn inspect(path: &Path) -> Result<(Archive, IpaInfo)> {
         });
     }
     let (index, app) = main.ok_or("IPA has no main app")?;
-    let mut data = Vec::new();
-    zip.by_index(index)?
-        .take(MAX_INFO_PLIST + 1)
-        .read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_INFO_PLIST {
-        return Err("oversized Info.plist".into());
-    }
-    let info = info(&plist::from_bytes(&data)?, extensions)?;
+    let mut read_info = |index| -> Result<IpaInfo> {
+        let mut data = Vec::new();
+        zip.by_index(index)?
+            .take(MAX_INFO_PLIST + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_INFO_PLIST {
+            return Err("oversized Info.plist".into());
+        }
+        info(&plist::from_bytes(&data)?)
+    };
+    let mut info = read_info(index)?;
     entries.retain_mut(|entry| {
         if let Ok(relative) = entry.relative.strip_prefix(&app) {
             entry.relative = relative.to_owned();
@@ -362,14 +441,86 @@ pub fn inspect(path: &Path) -> Result<(Archive, IpaInfo)> {
             false
         }
     });
-    Ok((Archive { zip, entries, app }, info))
+    // Only inspect framework metadata for LiveContainer. A framework alone
+    // should never prompt an unrelated host to receive a signing key.
+    let special = SpecialApp::from_bundle_id(&info.bundle_id);
+    if special.is_some() {
+        info.main_profile_blocker = Some(SPECIAL_PROFILE);
+    }
+    info.supports_key_embedding = match special {
+        Some(SpecialApp::LiveContainer) => {
+            let mut budget = 8 * MAX_INFO_PLIST;
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let path = &entry.relative;
+                    if path.file_name()? != "Info.plist"
+                        || path.parent()?.parent()? != Path::new("Frameworks")
+                    {
+                        return None;
+                    }
+                    budget = budget.checked_sub(entry.size?)?;
+                    read_info(entry.index).ok()
+                })
+                .any(|f| f.bundle_id == SpecialApp::SIDESTORE_ID)
+        }
+        Some(tool) => tool.supports_key_embedding(),
+        None => false,
+    };
+    let mut ids = BTreeSet::new();
+    let mut metadata_bytes = 0;
+    for entry in &entries {
+        let Some(path) = entry.relative.parent() else {
+            continue;
+        };
+        if entry.relative.file_name().is_none_or(|n| n != "Info.plist")
+            || path.extension().is_none_or(|ext| ext != "appex")
+        {
+            continue;
+        }
+        metadata_bytes += entry.size.ok_or("无效的扩展 Info.plist")?;
+        if metadata_bytes > 8 * MAX_INFO_PLIST {
+            return Err("扩展 Info.plist 总大小超过 8 MiB".into());
+        }
+        let ext = read_info(entry.index)?;
+        if !ids.insert(ext.bundle_id.clone()) {
+            return Err("IPA 包含重复的扩展 Bundle ID".into());
+        }
+        if path.parent() != Some(Path::new("PlugIns")) {
+            info.main_profile_blocker = Some(DIRECT_PLUGINS_ONLY);
+        }
+        info.extensions.push(ExtensionInfo {
+            name: ext.name.chars().take(128).collect(),
+            bundle_id: ext.bundle_id,
+            path: path.to_owned(),
+        });
+    }
+    info.extensions
+        .sort_by(|a, b| a.bundle_id.cmp(&b.bundle_id));
+    Ok((
+        Archive {
+            zip,
+            entries,
+            app,
+            staged: BTreeSet::new(),
+        },
+        info,
+    ))
 }
 impl Archive {
     pub(crate) fn bundle_path(&self, root: &Path) -> PathBuf {
         root.join(&self.app)
     }
 
-    pub fn stage(&mut self, root: &Path, progress: impl FnMut(u64)) -> Result<PathBuf> {
+    pub fn stage(
+        &mut self,
+        root: &Path,
+        keep: Option<&BTreeSet<PathBuf>>,
+        progress: impl FnMut(u64),
+    ) -> Result<PathBuf> {
+        // One selection governs staging, resource hashing and raw ZIP copying.
+        self.entries
+            .retain(|entry| !entry.skip_before_signing(keep));
         let bundle = self.bundle_path(root);
         let mut stream = ZipReadProgress::new(progress);
         let files: BTreeSet<_> = self
@@ -380,6 +531,7 @@ impl Archive {
             .collect();
         let mut directories = BTreeSet::new();
         let mut executables = BTreeSet::new();
+        self.staged.clear();
         for entry in &self.entries {
             let directory = if entry.size.is_none() {
                 entry.relative.as_path()
@@ -404,6 +556,7 @@ impl Archive {
                 && entry.stage_by_name()
             {
                 stage_file(&mut self.zip, entry, size, &bundle, &mut stream)?;
+                self.staged.insert(entry.index);
                 if entry.is_bundle_info()
                     && let Ok(info) =
                         plist::from_file::<_, Dictionary>(bundle.join(&entry.relative))
@@ -416,10 +569,14 @@ impl Archive {
         for entry in &self.entries {
             if let Some(size) = entry.size
                 && executables.contains(&entry.relative)
-                && !entry.stage_by_name()
+                && !self.staged.contains(&entry.index)
             {
                 stage_file(&mut self.zip, entry, size, &bundle, &mut stream)?;
+                self.staged.insert(entry.index);
             }
+        }
+        if directories.len().saturating_sub(1) + self.staged.len() > MAX_FILES {
+            return Err("too many bundle entries".into());
         }
         stream.finish();
         Ok(bundle)
@@ -428,28 +585,28 @@ impl Archive {
     pub(crate) fn hash_resources(
         &mut self,
         bundle: &Path,
-        progress: impl FnMut(u64),
+        mut progress: impl FnMut(u64, u64),
     ) -> Result<ResourceHashes> {
-        let staged = bundle_entries(bundle)?;
-        let mut stream = ZipReadProgress::new(progress);
+        let entries = self.entries.iter().filter_map(|entry| {
+            let size = entry.size?;
+            (!self.staged.contains(&entry.index)).then_some((entry, size))
+        });
+        let total = entries.clone().map(|(_, size)| size).sum();
+        let mut stream = ZipReadProgress::new(|bytes| progress(bytes, total));
         let mut resources = ResourceHashes::new();
-        for entry in &self.entries {
-            if let Some(size) = entry.size
-                && retains_original(&staged, &entry.relative)
-            {
-                // Match the signer's SHA-1 backend so ARM64 can use SHA instructions.
-                let mut sha1 = Sha1::new();
-                let mut sha256 = Context::new(&SHA256);
-                stream.read_entry(self.zip.by_index(entry.index)?, size, |chunk| {
-                    sha1.update(chunk);
-                    sha256.update(chunk);
-                    Ok(())
-                })?;
-                resources.insert(
-                    bundle.join(&entry.relative),
-                    (sha1.finalize().into(), sha256.finish().as_ref().try_into()?),
-                );
-            }
+        for (entry, size) in entries {
+            // Match the signer's SHA-1 backend so ARM64 can use SHA instructions.
+            let mut sha1 = Sha1::new();
+            let mut sha256 = Context::new(&SHA256);
+            stream.read_entry(self.zip.by_index(entry.index)?, size, |chunk| {
+                sha1.update(chunk);
+                sha256.update(chunk);
+                Ok(())
+            })?;
+            resources.insert(
+                bundle.join(&entry.relative),
+                (sha1.finalize().into(), sha256.finish().as_ref().try_into()?),
+            );
         }
         stream.finish();
         Ok(resources)
@@ -485,7 +642,13 @@ impl Archive {
             .create_new(true)
             .mode(0o600)
             .open(&output)?;
-        let mut zip = ZipWriter::new(BufWriter::with_capacity(ZIP_BUFFER, file));
+        // Streaming ZIP headers let us checksum the bytes as they are written.
+        let writer = PackageWriter {
+            file,
+            digest: Context::new(&SHA256),
+            size: 0,
+        };
+        let mut zip = ZipWriter::new_stream(BufWriter::with_capacity(ZIP_BUFFER, writer));
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         for (relative, size) in staged {
             let path = self.app.join(&relative);
@@ -508,15 +671,15 @@ impl Archive {
             let modified = original.last_modified().unwrap_or_else(DateTime::default);
             zip.raw_copy_file_touch(original, modified, Some(0o644 | entry.execute))?;
         }
-        zip.finish()?.flush()?;
-        let (digest, size) = hash_reader(BufReader::with_capacity(
-            ZIP_BUFFER,
-            fs::File::open(&output)?,
-        ))?;
+        let writer = zip
+            .finish()?
+            .into_inner()
+            .into_inner()
+            .map_err(|error| error.into_error())?;
         Ok(PackedIpa {
             path: output,
-            size,
-            digest,
+            size: writer.size,
+            digest: writer.digest.finish(),
         })
     }
 }
@@ -550,15 +713,6 @@ fn retains_original(staged: &BTreeMap<PathBuf, Option<u64>>, path: &Path) -> boo
         && path.parent().is_some_and(|parent| {
             parent.as_os_str().is_empty() || staged.get(parent) == Some(&None)
         })
-}
-
-fn hash_reader(reader: impl Read) -> Result<(Digest, u64)> {
-    let mut input = DigestReader {
-        reader,
-        digest: Context::new(&SHA256),
-    };
-    let size = io::copy(&mut input, &mut io::sink())?;
-    Ok((input.digest.finish(), size))
 }
 
 fn bundle_entries(root: &Path) -> Result<BTreeMap<PathBuf, Option<u64>>> {
@@ -600,7 +754,7 @@ fn bundle_entries(root: &Path) -> Result<BTreeMap<PathBuf, Option<u64>>> {
 
 pub fn bundle_info(path: &Path) -> Result<IpaInfo> {
     let d: Dictionary = plist::from_file(path.join("Info.plist"))?;
-    info(&d, 0)
+    info(&d)
 }
 
 fn executable_name(info: &Dictionary) -> Result<&str> {
@@ -696,18 +850,59 @@ pub(crate) fn signing_application(root: &Path, mode: ExtensionMode) -> Result<Ap
         .into_iter()
         .filter(|path| path != root)
         .collect();
-    if children
-        .iter()
-        .any(|path| !signable.contains(path.as_path()))
+    if children.len() != extensions.len()
+        || children.iter().any(|path| {
+            !signable.contains(path.as_path()) || path.extension().is_none_or(|ext| ext != "appex")
+        })
     {
-        return Err("此 IPA 含有当前签名器无法签装的扩展或嵌套 App".into());
+        return Err("此 IPA 含有当前签名器无法签装的扩展或嵌套 App，请移除后重试".into());
     }
-    if mode == ExtensionMode::Shared && children.len() != extensions.len() {
-        return Err("此 IPA 含有当前签名器无法共用描述文件的嵌套目标".into());
+    if mode == ExtensionMode::MainProfile && app.get_special_app().is_some() {
+        return Err(SPECIAL_PROFILE.into());
+    }
+    if matches!(mode, ExtensionMode::MainProfile | ExtensionMode::Custom) && children.is_empty() {
+        return Err("没有可保留的扩展，请重新选择".into());
     }
     Ok(app)
 }
 
+/// Read original claims before the signer changes IDs and Mach-O signatures.
+#[derive(Default, Clone)]
+pub(crate) struct ProfilePlan {
+    pub main_profile: bool,
+    pub requests: Option<BTreeMap<String, Dictionary>>,
+}
+
+impl ProfilePlan {
+    pub fn prepare(app: &Application, expected: &str, mode: ExtensionMode) -> Result<Self> {
+        let main = bundle_identifier(&app.bundle.app_info)?;
+        let mut requests = BTreeMap::new();
+        // Dedicated signers (notably LiveContainer/LiveProcess) manage their own shared groups.
+        if app.get_special_app().is_some() {
+            return Ok(Self::default());
+        }
+        for ext in app.bundle.app_extensions() {
+            let suffix = bundle_identifier(&ext.app_info)?
+                .strip_prefix(main)
+                .filter(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+                .ok_or("扩展的 Bundle ID 与主 App 不匹配")?;
+            let id = format!("{expected}{suffix}");
+            if id.len() > 255 || requests.contains_key(&id) {
+                return Err("签名目标的 Bundle ID 重复或过长".into());
+            }
+            let exe = bundle_executable(&ext.bundle_dir, &ext.app_info)?;
+            let claims = macho_entitlements::read(&exe)
+                .map_err(|err| format!("无法核对扩展 {id} 的原始权限。{err}"))?;
+            requests.insert(id, claims);
+        }
+        Ok(Self {
+            main_profile: mode == ExtensionMode::MainProfile,
+            requests: Some(requests),
+        })
+    }
+}
+
+#[cfg(test)]
 pub fn remove_extensions(root: &Path) -> Result<()> {
     for path in bundle_paths(root)?.into_iter().rev() {
         if path.extension().is_some_and(|ext| ext == "appex") {
@@ -719,7 +914,7 @@ pub fn remove_extensions(root: &Path) -> Result<()> {
 
 pub struct VerifiedIpa {
     pub profiles: Vec<profiles::Profile>,
-    pub(crate) shared: Option<wildcard::Proof>,
+    pub(crate) extensions: BTreeSet<String>,
     main_access_groups: DataAccessGroups,
 }
 
@@ -729,28 +924,40 @@ pub fn verify_signed(
     udid: &str,
     expected: &str,
     certificate_fingerprint: &str,
-    shared: Option<wildcard::Proof>,
+    plan: ProfilePlan,
 ) -> Result<VerifiedIpa> {
     let mut profiles = Vec::new();
-    let mut ids = BTreeSet::new();
+    let mut extensions = BTreeSet::new();
     let mut main_access_groups = None;
+    let mut main_profile = None;
     for path in bundle_paths(root)? {
         let details: Dictionary = plist::from_file(path.join("Info.plist"))?;
         let id = bundle_identifier(&details)?.to_owned();
         if path == root && id != expected {
             return Err("signed bundle identifier does not equal confirmed target".into());
         }
-        if !ids.insert(id.clone()) {
-            return Err("签名产物含有重复的 Bundle ID".into());
+        let child = path != root;
+        if child
+            && (id == expected
+                || !extensions.insert(id.clone())
+                || path.parent() != Some(root.join("PlugIns").as_path())
+                || path.extension().is_none_or(|ext| ext != "appex"))
+        {
+            return Err("签名产物含有重复或不支持的签名目标".into());
         }
         let raw = fs::read(path.join("embedded.mobileprovision"))?;
+        let claims = macho_entitlements::read(&bundle_executable(&path, &details)?)
+            .map_err(|error| format!("无法读取签名目标 {id} 的实际权限。{error}"))?;
+        let reuse = child && plan.main_profile;
+        if reuse && main_profile.as_ref() != Some(&raw) {
+            return Err(format!("扩展 {id} 没有使用与主 App 相同的描述文件").into());
+        }
         let p = profiles::parse(&raw)?;
-        let authorized = match &shared {
-            Some(proof) => p.bundle_id == proof.profile_id && wildcard::covers(&p.bundle_id, &id),
-            None => p.bundle_id == id,
-        };
         if p.team != team
-            || !authorized
+            || p.entitlements
+                .get("com.apple.developer.team-identifier")
+                .is_some_and(|v| v.as_string() != Some(team))
+            || p.bundle_id != if reuse { expected } else { &id }
             || !p.development
             || !p.devices.contains(udid)
             || p.date <= std::time::SystemTime::now()
@@ -760,38 +967,55 @@ pub fn verify_signed(
         if !p.certs.contains(certificate_fingerprint) {
             return Err(format!("profile for {id} does not allow the signing certificate").into());
         }
-        let claims = macho_entitlements::read(&bundle_executable(&path, &details)?)
-            .map_err(|error| format!("无法读取签名目标 {id} 的实际权限。{error}"))?;
         let groups = DataAccessGroups::read(&claims)
             .map_err(|error| format!("签名目标 {id} 的组权限格式无效。{error}"))?;
-        if let Some(proof) = &shared {
-            proof.verify_bundle(&id, &raw, &claims)?;
-        } else {
-            for key in [
-                "application-identifier",
-                "com.apple.developer.team-identifier",
-            ] {
-                if claims.get(key) != p.entitlements.get(key) {
-                    return Err(format!("签名目标 {id} 的 {key} 与描述文件不一致").into());
+        for key in [
+            "application-identifier",
+            "com.apple.developer.team-identifier",
+        ] {
+            if claims.get(key) != p.entitlements.get(key) {
+                return Err(format!("签名目标 {id} 的 {key} 与描述文件不一致").into());
+            }
+        }
+        groups
+            .verify_profile(&p.entitlements)
+            .map_err(|error| format!("签名目标 {id} 的组权限校验失败。{error}"))?;
+        if child {
+            if let Some(requests) = &plan.requests {
+                let original = requests.get(&id).ok_or("出现未选择的扩展")?;
+                if claims != entitlements::for_extension(&p.entitlements, original)? {
+                    return Err(format!("扩展 {id} 的实际签名权限与预期不一致").into());
                 }
             }
-            groups
-                .verify_profile(&p.entitlements)
-                .map_err(|error| format!("签名目标 {id} 的组权限校验失败。{error}"))?;
-        }
-        if path == root {
+        } else {
+            if plan.main_profile {
+                if claims
+                    .get("com.apple.developer.team-identifier")
+                    .and_then(Value::as_string)
+                    != Some(team)
+                    || claims != entitlements::for_signing(&p.entitlements, None)?
+                {
+                    return Err("主 App 的签名权限与主描述文件不一致".into());
+                }
+                main_profile = Some(raw);
+            }
             main_access_groups = Some(groups);
         }
-        if shared.is_none() || profiles.is_empty() {
+        if !reuse {
             profiles.push(p);
         }
     }
-    if let Some(proof) = &shared {
-        proof.check_targets(&ids)?;
+    if plan
+        .requests
+        .as_ref()
+        .is_some_and(|r| r.keys().ne(extensions.iter()))
+        || (plan.main_profile && extensions.is_empty())
+    {
+        return Err("签名后的扩展列表与签名前不一致".into());
     }
     Ok(VerifiedIpa {
         profiles,
-        shared,
+        extensions,
         main_access_groups: main_access_groups.ok_or("签名产物缺少主 App 的权限")?,
     })
 }
@@ -838,24 +1062,50 @@ fn overwrite_readback<'a>(
 pub(crate) struct InstalledApp {
     app: App,
     profiles: Vec<profiles::Profile>,
-    raw_profiles: Vec<Vec<u8>>,
 }
 
+pub(crate) const MAIN_PROFILE_NEW_ONLY: &str =
+    "目标 App 已安装。「使用主描述文件」仅限新装，已停止以保护现有数据。";
+
 impl InstalledApp {
-    pub(crate) async fn read(device: &mut Session, id: &str) -> Result<Option<Self>> {
-        let Some(app) = device.apps().await?.into_iter().find(|app| app.id == id) else {
+    pub(crate) async fn read(
+        device: &mut Session,
+        ws: &Workspace,
+        team: &str,
+        id: &str,
+        mode: ExtensionMode,
+    ) -> Result<Option<Self>> {
+        if mode == ExtensionMode::MainProfile {
+            if device.is_installed(id).await? {
+                return Err(MAIN_PROFILE_NEW_ONLY.into());
+            }
+            return Ok(None);
+        }
+        let Some(app) = device.installed_target(id).await? else {
             return Ok(None);
         };
+        if mode != ExtensionMode::Remove {
+            let modes = InstallModes::read(ws, &device.info.udid)?;
+            Self::protect_extensions(&app, &modes, team)?;
+        }
         let raw_profiles = device.raw_profiles().await?;
         let (profiles, failed) = profiles::parse_all(&raw_profiles);
         if failed != 0 {
             return Err("设备上有无法解析的旧描述文件，无法安全覆盖安装".into());
         }
-        Ok(Some(Self {
-            app,
-            profiles,
-            raw_profiles,
-        }))
+        Ok(Some(Self { app, profiles }))
+    }
+
+    fn protect_extensions(app: &App, modes: &InstallModes, team: &str) -> Result<()> {
+        // Shared extensions leave no separate provisioning profile in misagent.
+        if matches!(
+            app.plugins,
+            PluginSignatures::Known { .. } | PluginSignatures::Incomplete
+        ) || modes.get(app, team).is_some_and(|m| m.has_extensions())
+        {
+            return Err("已安装的 App 含有扩展，无法核对扩展的实际组权限，已停止覆盖安装".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn preflight(&self, root: &Path, team: &str, mode: ExtensionMode) -> Result<()> {
@@ -865,29 +1115,16 @@ impl InstalledApp {
         overwrite_readback(&self.app, team, &self.profiles, has_child_bundles, mode)?;
         Ok(())
     }
-
-    pub(crate) fn check_shared(
-        &self,
-        proof: &wildcard::Proof,
-        ws: &Workspace,
-        team: &str,
-        udid: &str,
-    ) -> Result<()> {
-        proof.check_overwrite(ws, team, udid, &self.app, &self.raw_profiles)
-    }
 }
 
 impl VerifiedIpa {
     pub(crate) fn check_overwrite(
         &self,
         installed: &InstalledApp,
-        ws: &Workspace,
-        udid: &str,
         mode: ExtensionMode,
     ) -> Result<()> {
-        if let Some(proof) = &self.shared {
-            let main = self.profiles.first().ok_or("通配签名缺少描述文件")?;
-            return installed.check_shared(proof, ws, &main.team, udid);
+        if mode == ExtensionMode::MainProfile {
+            return Err(MAIN_PROFILE_NEW_ONLY.into());
         }
         self.check_separate_overwrite(&installed.app, &installed.profiles, mode)
     }
@@ -945,10 +1182,30 @@ pub(crate) mod tests {
     };
     use std::time::{Duration, SystemTime};
 
+    pub(crate) fn write_extension_fixture(path: &Path) {
+        for (folder, id) in [
+            (path.to_owned(), "com.example.app"),
+            (path.join("PlugIns/Widget.appex"), "com.example.app.widget"),
+        ] {
+            fs::create_dir_all(&folder).unwrap();
+            let info = Dictionary::from_iter([
+                ("CFBundleIdentifier", id),
+                ("CFBundleExecutable", "Binary"),
+            ]);
+            plist::to_file_xml(folder.join("Info.plist"), &info).unwrap();
+            let mut claims = group_claims(&["SOURCE.com.example.shared"], &[]);
+            claims.insert(
+                "application-identifier".into(),
+                format!("SOURCE.{id}").into(),
+            );
+            macho_entitlements::write_signed_fixture(&folder.join("Binary"), id, "SOURCE", &claims);
+        }
+    }
+
     pub(crate) fn verified_fixture() -> VerifiedIpa {
         VerifiedIpa {
             profiles: Vec::new(),
-            shared: None,
+            extensions: BTreeSet::new(),
             main_access_groups: DataAccessGroups::read(&Dictionary::new()).unwrap(),
         }
     }
@@ -979,6 +1236,7 @@ pub(crate) mod tests {
                 .as_string()
                 .map(str::to_owned),
             access_groups: Some(DataAccessGroups::read(claims).unwrap()),
+            plugins: Default::default(),
         }
     }
 
@@ -1002,6 +1260,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn key_embedding_requires_a_supported_tool_or_embedded_sidestore() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let path = scratch.0.join("tool.ipa");
+        let side = "com.SideStore.SideStore";
+        let lc = "com.kdt.livecontainer";
+        for (main, framework, expected) in [
+            ("com.example.app", None, false),
+            ("com.example.app", Some(("SideStore", side)), false),
+            ("com.rileytestut.AltStore", None, true),
+            ("app.stik.store", None, true),
+            (side, None, true),
+            (lc, None, false),
+            (lc, Some(("SideStore", "com.example.framework")), false),
+            (lc, Some(("Embedded", side)), true),
+        ] {
+            let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
+            let options = SimpleFileOptions::default();
+            let mut add = |dir: &str, id: &str| {
+                zip.start_file(format!("Payload/Tool.app/{dir}Info.plist"), options)
+                    .unwrap();
+                let info = Dictionary::from_iter([("CFBundleIdentifier", id)]);
+                plist::to_writer_xml(&mut zip, &info).unwrap();
+            };
+            add("", main);
+            if let Some((name, id)) = framework {
+                add(&format!("Frameworks/{name}.framework/"), id);
+            }
+            zip.finish().unwrap();
+            let (_, info) = inspect(&path).unwrap();
+            assert_eq!(
+                info.supports_key_embedding, expected,
+                "{main} {framework:?}"
+            );
+            assert_eq!(
+                info.selection(ExtensionMode::MainProfile, None).is_err(),
+                main != "com.example.app"
+            );
+            assert!(info.selection(ExtensionMode::Separate, None).is_ok());
+        }
+    }
+
+    #[test]
     fn resource_hashing_reports_progress_without_staging_a_large_entry() {
         use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
@@ -1012,10 +1312,13 @@ pub(crate) mod tests {
         let mut progress = Vec::new();
         let (mut archive, info) = inspect(&path).unwrap();
         assert_eq!(info.bundle_id, "com.example.app");
-        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
+        let bundle = archive.stage(&scratch.0, None, |_| {}).unwrap();
         assert_eq!(bundle_info(&bundle).unwrap().bundle_id, "com.example.app");
         let resources = archive
-            .hash_resources(&bundle, |bytes| progress.push(bytes))
+            .hash_resources(&bundle, |bytes, total| {
+                assert_eq!(total, size);
+                progress.push(bytes);
+            })
             .unwrap();
         let data = vec![0; size as usize];
         let (sha1, sha256) = &resources[&bundle.join("payload")];
@@ -1031,6 +1334,151 @@ pub(crate) mod tests {
                 .any(|bytes| (PROGRESS_CHUNK..size).contains(bytes))
         );
         assert_eq!(progress.last(), Some(&size));
+    }
+
+    #[test]
+    fn staging_skips_removed_extensions_and_replaced_main_signature_files() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let source_path = scratch.0.join("original.ipa");
+        let mut source = ZipWriter::new(fs::File::create(&source_path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let info = Dictionary::from_iter([
+            ("CFBundleIdentifier", "com.example.app"),
+            ("CFBundleExecutable", "Executable"),
+        ]);
+        let mut info_bytes = Vec::new();
+        plist::to_writer_binary(&mut info_bytes, &info).unwrap();
+        for (name, bytes) in [
+            ("Info.plist", info_bytes.as_slice()),
+            ("Executable", b"main binary".as_slice()),
+            ("embedded.mobileprovision", b"old profile".as_slice()),
+            ("_CodeSignature/CodeResources", b"old seal".as_slice()),
+            (
+                "PlugIns/Widget.appex/Widget.dylib",
+                b"old extension binary".as_slice(),
+            ),
+            (
+                "PlugIns/Widget.appex/asset",
+                b"old extension asset".as_slice(),
+            ),
+            ("asset", b"resource".as_slice()),
+        ] {
+            source
+                .start_file(format!("Payload/Example.app/{name}"), options)
+                .unwrap();
+            source.write_all(bytes).unwrap();
+        }
+        source.finish().unwrap();
+
+        let (mut archive, _) = inspect(&source_path).unwrap();
+        let mut prepared_bytes = 0;
+        let bundle = archive
+            .stage(&scratch.0, Some(&BTreeSet::new()), |bytes| {
+                prepared_bytes = bytes
+            })
+            .unwrap();
+        assert_eq!(
+            prepared_bytes,
+            (info_bytes.len() + b"main binary".len()) as u64
+        );
+        assert!(!bundle.join("embedded.mobileprovision").exists());
+        assert!(!bundle.join("_CodeSignature/CodeResources").exists());
+        assert!(!bundle.join("PlugIns/Widget.appex").exists());
+        let hashes = archive.hash_resources(&bundle, |_, _| {}).unwrap();
+        assert_eq!(hashes.keys().collect::<Vec<_>>(), [&bundle.join("asset")]);
+    }
+
+    #[test]
+    fn custom_selection_excludes_the_entire_extension_from_staging_hashing_and_packing() {
+        let scratch = Scratch::new(&std::env::temp_dir()).unwrap();
+        let fixture = scratch.0.join("Fixture.app");
+        write_extension_fixture(&fixture);
+        let source_path = scratch.0.join("original.ipa");
+        let mut source = ZipWriter::new(fs::File::create(&source_path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for path in [
+            "Info.plist",
+            "Binary",
+            "PlugIns/Widget.appex/Info.plist",
+            "PlugIns/Widget.appex/Binary",
+        ] {
+            source
+                .start_file(format!("Payload/Example.app/{path}"), options)
+                .unwrap();
+            source
+                .write_all(&fs::read(fixture.join(path)).unwrap())
+                .unwrap();
+        }
+        source
+            .start_file(
+                "Payload/Example.app/PlugIns/Share.appex/Info.plist",
+                options,
+            )
+            .unwrap();
+        plist::to_writer_binary(
+            &mut source,
+            &Dictionary::from_iter([
+                ("CFBundleIdentifier", "com.example.app.share"),
+                ("CFBundleDisplayName", "Share"),
+                ("CFBundleExecutable", "Bad"),
+            ]),
+        )
+        .unwrap();
+        for path in [
+            "Share.appex/Bad",
+            "Share.appex/Bad.dylib",
+            "Share.appex/res",
+            "Widget.appex/res",
+        ] {
+            source
+                .start_file(format!("Payload/Example.app/PlugIns/{path}"), options)
+                .unwrap();
+            source.write_all(b"example").unwrap();
+        }
+        source.finish().unwrap();
+        let (mut archive, info) = inspect(&source_path).unwrap();
+        assert_eq!(info.extensions.len(), 2);
+        assert_eq!(info.extensions[0].name, "Share");
+        let widget = "com.example.app.widget".to_owned();
+        for bad in [
+            vec![],
+            vec!["../Widget.appex".into()],
+            vec![widget.clone(), widget.clone()],
+        ] {
+            assert!(info.selection(ExtensionMode::Custom, Some(&bad)).is_err());
+        }
+        let keep = Some(std::slice::from_ref(&widget));
+        assert!(info.selection(ExtensionMode::Separate, keep).is_err());
+        let paths = info.selection(ExtensionMode::Custom, keep).unwrap();
+        let bundle = archive.stage(&scratch.0, paths.as_ref(), |_| {}).unwrap();
+        assert!(!bundle.join("PlugIns/Share.appex").exists());
+        let app = signing_application(&bundle, ExtensionMode::Custom).unwrap();
+        let plan =
+            ProfilePlan::prepare(&app, "com.example.app.TEAM", ExtensionMode::Custom).unwrap();
+        assert!(!plan.main_profile);
+        assert_eq!(
+            plan.requests.unwrap().into_keys().collect::<Vec<_>>(),
+            ["com.example.app.TEAM.widget"]
+        );
+        let hashes = archive.hash_resources(&bundle, |_, _| {}).unwrap();
+        assert_eq!(
+            hashes.keys().collect::<Vec<_>>(),
+            [&bundle.join("PlugIns/Widget.appex/res")]
+        );
+        let package = archive
+            .pack_signed(&bundle, &hashes, scratch.0.join("result.ipa"))
+            .unwrap();
+        let mut packed = ZipArchive::new(fs::File::open(package.path).unwrap()).unwrap();
+        assert!(
+            !packed
+                .file_names()
+                .any(|name| name.unwrap().contains("Share.appex"))
+        );
+        assert!(
+            packed
+                .by_name("Payload/Example.app/PlugIns/Widget.appex/res")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1055,8 +1503,8 @@ pub(crate) mod tests {
         source.finish().unwrap();
 
         let (mut archive, _) = inspect(&source_path).unwrap();
-        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
-        let resources = archive.hash_resources(&bundle, |_| {}).unwrap();
+        let bundle = archive.stage(&scratch.0, None, |_| {}).unwrap();
+        let resources = archive.hash_resources(&bundle, |_, _| {}).unwrap();
         assert_eq!(resources.len(), 3);
         fs::write(bundle.join("adjusted.txt"), b"modified resource").unwrap();
         remove_extensions(&bundle).unwrap();
@@ -1064,6 +1512,7 @@ pub(crate) mod tests {
             .pack_signed(&bundle, &resources, scratch.0.join("signed.ipa"))
             .unwrap();
         let output = fs::read(&package.path).unwrap();
+        assert_eq!(package.size, output.len() as u64);
         assert_eq!(
             package.digest.as_ref(),
             ring::digest::digest(&SHA256, &output).as_ref()
@@ -1160,8 +1609,8 @@ pub(crate) mod tests {
         source.finish().unwrap();
 
         let (mut archive, _) = inspect(&source_path).unwrap();
-        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
-        let hashes = archive.hash_resources(&bundle, |_| {}).unwrap();
+        let bundle = archive.stage(&scratch.0, None, |_| {}).unwrap();
+        let hashes = archive.hash_resources(&bundle, |_, _| {}).unwrap();
         assert_eq!(hashes.len(), 5);
         assert!(hashes.keys().all(|path| !path.exists()));
         fs::remove_file(directory.join(replaced_by_dir)).unwrap();
@@ -1213,8 +1662,8 @@ pub(crate) mod tests {
         file.write_all(&[1]).unwrap();
         drop(file);
         let (mut archive, _) = inspect(&path).unwrap();
-        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
-        assert!(archive.hash_resources(&bundle, |_| {}).is_err());
+        let bundle = archive.stage(&scratch.0, None, |_| {}).unwrap();
+        assert!(archive.hash_resources(&bundle, |_, _| {}).is_err());
     }
 
     #[test]
@@ -1239,7 +1688,7 @@ pub(crate) mod tests {
         }
         source.finish().unwrap();
         let (mut archive, _) = inspect(&path).unwrap();
-        let bundle = archive.stage(&scratch.0, |_| {}).unwrap();
+        let bundle = archive.stage(&scratch.0, None, |_| {}).unwrap();
         assert!(bundle.join("Frameworks").is_file());
         assert!(validate_signing_paths(&bundle).is_err());
     }
@@ -1261,7 +1710,7 @@ pub(crate) mod tests {
     fn reject_bad_id() {
         let mut d = Dictionary::new();
         d.insert("CFBundleIdentifier".into(), Value::String("a/b".into()));
-        assert!(info(&d, 0).is_err());
+        assert!(info(&d).is_err());
     }
     #[test]
     fn exact_payload() {
@@ -1330,9 +1779,47 @@ pub(crate) mod tests {
         assert!(reason.contains("无法签装"), "{reason}");
         fs::rename(root.join("Extensions"), root.join("PlugIns")).unwrap();
         assert!(signing_application(&root, ExtensionMode::Separate).is_ok());
-        assert!(signing_application(&root, ExtensionMode::Shared).is_ok());
+        let mut app = signing_application(&root, ExtensionMode::MainProfile).unwrap();
+        app.bundle.app_extensions_mut()[0].set_bundle_identifier("example.app2.Widget");
+        assert!(
+            ProfilePlan::prepare(&app, "example.app.TEAM", ExtensionMode::MainProfile).is_err()
+        );
         remove_extensions(&root).unwrap();
+        assert!(signing_application(&root, ExtensionMode::MainProfile).is_err());
         assert!(signing_application(&root, ExtensionMode::Remove).is_ok());
+    }
+
+    #[test]
+    fn shared_extensions_are_protected_without_a_child_profile() {
+        let root = Scratch::new(&std::env::temp_dir()).unwrap();
+        let ws = Workspace::open(root.0.clone()).unwrap();
+        let main = profiles::parse(&synthetic_cms(&sample())).unwrap();
+        let mut app = installed_app(&main, &main.entitlements);
+        let empty = InstallModes::default();
+        assert!(InstalledApp::protect_extensions(&app, &empty, &main.team).is_ok());
+        app.plugins = PluginSignatures::Known {
+            shared: 1,
+            independent: BTreeSet::new(),
+        };
+        assert!(InstalledApp::protect_extensions(&app, &empty, &main.team).is_err());
+        app.plugins = PluginSignatures::Incomplete;
+        assert!(InstalledApp::protect_extensions(&app, &empty, &main.team).is_err());
+        app.plugins = PluginSignatures::Unavailable;
+        let mut signed = verified_fixture();
+        signed.profiles.push(main.clone());
+        signed.extensions.insert(format!("{}.widget", app.id));
+        InstallModes::record(
+            &ws,
+            "UDID",
+            std::slice::from_ref(&app),
+            &app.id,
+            ExtensionMode::MainProfile,
+            &signed,
+        )
+        .unwrap();
+        let saved = InstallModes::read(&ws, "UDID").unwrap();
+        assert!(InstalledApp::protect_extensions(&app, &saved, &main.team).is_err());
+        assert!(InstalledApp::protect_extensions(&app, &saved, "OTHER").is_ok());
     }
 
     #[test]
@@ -1344,7 +1831,7 @@ pub(crate) mod tests {
         let mut app = installed_app(&main, &main.entitlements);
         let signed = VerifiedIpa {
             profiles: vec![main.clone()],
-            shared: None,
+            extensions: BTreeSet::new(),
             main_access_groups: DataAccessGroups::read(&main.entitlements).unwrap(),
         };
         assert!(
@@ -1363,6 +1850,153 @@ pub(crate) mod tests {
                 .check_separate_overwrite(&app, &old, ExtensionMode::Remove)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn extension_claims_respect_original_requests_and_the_current_profile() {
+        const KEYCHAIN: &str = "keychain-access-groups";
+        const GROUPS: &str = "com.apple.security.application-groups";
+        let mut allowed = group_claims(
+            &["PREFIX.*", "com.apple.token"],
+            &["group.app.TEAM", "group.parent.TEAM"],
+        );
+        allowed.insert(
+            "application-identifier".into(),
+            "PREFIX.com.app.TEAM".into(),
+        );
+        allowed.insert("com.apple.developer.team-identifier".into(), "TEAM".into());
+        allowed.insert("get-task-allow".into(), true.into());
+        allowed.insert("parent-only".into(), true.into());
+        allowed.insert(
+            "capabilities".into(),
+            Value::Array(vec!["one".into(), "two".into()]),
+        );
+        let mut requested = group_claims(
+            &["OLD.shared", "com.apple.token", "OLD.shared"],
+            &["group.app", "group.unavailable"],
+        );
+        requested.insert(
+            "capabilities".into(),
+            Value::Array(vec!["two".into(), "three".into()]),
+        );
+        requested.insert("unavailable".into(), true.into());
+        let claims = entitlements::for_extension(&allowed, &requested).unwrap();
+        for key in [
+            "application-identifier",
+            "com.apple.developer.team-identifier",
+            "get-task-allow",
+        ] {
+            assert_eq!(claims[key], allowed[key]);
+        }
+        assert_eq!(
+            claims[KEYCHAIN],
+            Value::Array(vec!["PREFIX.shared".into(), "com.apple.token".into()])
+        );
+        assert_eq!(claims[GROUPS], Value::Array(vec!["group.app.TEAM".into()]));
+        assert_eq!(claims["capabilities"], Value::Array(vec!["two".into()]));
+        assert!(!claims.contains_key("parent-only") && !claims.contains_key("unavailable"));
+        let basic = entitlements::for_extension(&allowed, &Dictionary::new()).unwrap();
+        assert_eq!(basic.len(), 3);
+        let wildcard =
+            entitlements::for_extension(&allowed, &group_claims(&["OLD.*"], &[])).unwrap();
+        assert_eq!(
+            wildcard[KEYCHAIN],
+            Value::Array(vec!["PREFIX.com.app.TEAM".into()])
+        );
+        allowed.insert(
+            KEYCHAIN.into(),
+            Value::Array(vec!["PREFIX.com.app.TEAM".into()]),
+        );
+        assert!(entitlements::for_extension(&allowed, &requested).is_err());
+    }
+
+    #[test]
+    fn main_profile_preserves_extension_ids_with_one_profile_and_per_target_claims() {
+        use apple_codesign_quick::{BundleSigningSettings, sign_bundle};
+
+        let temp = Scratch::new(&std::env::temp_dir()).unwrap();
+        let bundle = temp.0.join("Example.app");
+        let extension = bundle.join("PlugIns/Widget.appex");
+        write_extension_fixture(&bundle);
+        let main = "com.example.app.TEAM";
+        let child = "com.example.app.TEAM.widget";
+        let mut app = signing_application(&bundle, ExtensionMode::MainProfile).unwrap();
+        let plan = ProfilePlan::prepare(&app, main, ExtensionMode::MainProfile).unwrap();
+        let request = &plan.requests.as_ref().unwrap()[child];
+        app.update_bundle_id("com.example.app", main).unwrap();
+        app.bundle.write_info().unwrap();
+        app.bundle.app_extensions()[0].write_info().unwrap();
+
+        let mut profile = sample();
+        profile.insert(
+            "ExpirationDate".into(),
+            Value::Date((SystemTime::now() + Duration::from_secs(3600)).into()),
+        );
+        let allowed = profile
+            .get_mut("Entitlements")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap();
+        allowed.insert(
+            "application-identifier".into(),
+            format!("TEAM.{main}").into(),
+        );
+        allowed.insert("com.apple.developer.team-identifier".into(), "TEAM".into());
+        allowed.extend(group_claims(&["TEAM.*"], &["group.com.example.app.TEAM"]));
+        let claims = entitlements::for_signing(allowed, None).unwrap();
+        let child_claims = entitlements::for_extension(allowed, request).unwrap();
+        assert_ne!(claims, child_claims);
+        assert_eq!(
+            child_claims["keychain-access-groups"],
+            Value::Array(vec!["TEAM.com.example.shared".into()])
+        );
+        assert!(!child_claims.contains_key("com.apple.security.application-groups"));
+        let raw = synthetic_cms(&profile);
+        let mut settings = BundleSigningSettings::new("TEAM", claims.clone(), None);
+        settings.embedded_mobileprovision = Some(&raw);
+        settings
+            .embedded_mobileprovisions_by_bundle_id
+            .insert(child.into(), &raw);
+        settings
+            .entitlements_by_bundle_id
+            .insert(child.into(), child_claims.clone());
+        sign_bundle(&bundle, &settings).unwrap();
+
+        let cert = profiles::fingerprint(&[1, 2, 3]);
+        let plan = || plan.clone();
+        let verify = |mode| verify_signed(&bundle, "TEAM", "UDID", main, &cert, mode);
+        let signed = verify(plan()).unwrap();
+        assert_eq!(signed.profiles.len(), 1);
+        assert!(signed.extensions.contains(child));
+        assert!(verify(ProfilePlan::default()).is_err());
+        assert!(verify_signed(&bundle, "TEAM", "OTHER", main, &cert, plan()).is_err());
+        assert!(verify_signed(&bundle, "TEAM", "UDID", main, "other", plan()).is_err());
+        let installed = InstalledApp {
+            app: installed_app(&signed.profiles[0], &claims),
+            profiles: signed.profiles.clone(),
+        };
+        assert!(
+            signed
+                .check_overwrite(&installed, ExtensionMode::MainProfile)
+                .is_err()
+        );
+
+        let embedded = extension.join("embedded.mobileprovision");
+        profile.insert("UUID".into(), "different".into());
+        fs::write(&embedded, synthetic_cms(&profile)).unwrap();
+        assert!(verify(plan()).is_err());
+        fs::write(&embedded, &raw).unwrap();
+        let mut changed = child_claims;
+        changed.insert("extra-capability".into(), Value::Boolean(true));
+        macho_entitlements::write_signed_fixture(
+            &extension.join("Binary"),
+            child,
+            "TEAM",
+            &changed,
+        );
+        assert!(verify(plan()).is_err());
+        remove_extensions(&bundle).unwrap();
+        assert!(verify(plan()).is_err());
     }
 
     #[test]
@@ -1401,7 +2035,9 @@ pub(crate) mod tests {
         }
         let cert = profiles::fingerprint(&[1, 2, 3]);
         let other = profiles::fingerprint(&[4, 5, 6]);
-        let verify = |fp| verify_signed(&bundle, "TEAM", "UDID", main_id, fp, None).is_ok();
+        let verify = |fp| {
+            verify_signed(&bundle, "TEAM", "UDID", main_id, fp, ProfilePlan::default()).is_ok()
+        };
         assert!(verify(&cert));
         assert!(!verify(&other));
 
@@ -1427,7 +2063,7 @@ pub(crate) mod tests {
         let mut app = installed_app(&profile, &candidate_groups);
         let signed = VerifiedIpa {
             profiles: vec![profile.clone()],
-            shared: None,
+            extensions: BTreeSet::new(),
             main_access_groups: DataAccessGroups::read(&candidate_groups).unwrap(),
         };
         let accepts = |app| {
@@ -1465,7 +2101,7 @@ pub(crate) mod tests {
         profile.entitlements.extend(group_claims(&["TEAM.*"], &[]));
         let signed = VerifiedIpa {
             profiles: vec![profile.clone()],
-            shared: None,
+            extensions: BTreeSet::new(),
             main_access_groups: DataAccessGroups::read(&group_claims(
                 &["TEAM.com.example.app"],
                 &[],
@@ -1494,7 +2130,6 @@ pub(crate) mod tests {
         let installed = InstalledApp {
             app,
             profiles: vec![profile.clone()],
-            raw_profiles: Vec::new(),
         };
         let reason = installed
             .preflight(&bundle, &profile.team, ExtensionMode::Separate)

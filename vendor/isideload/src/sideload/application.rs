@@ -90,8 +90,7 @@ impl Application {
                     let entries = isideload_vfs::fs::read_dir(&temp_path)
                         .context("Failed to read temporary directory for error reporting")?;
                     for entry in entries.flatten() {
-                        contents
-                            .push_str(&format!("{}\n", entry.file_name().to_string_lossy()));
+                        contents.push_str(&format!("{}\n", entry.file_name().to_string_lossy()));
                     }
                 }
                 bail!(SideloadError::InvalidBundle(format!(
@@ -108,31 +107,17 @@ impl Application {
     }
 
     pub fn get_special_app(&self) -> Option<SpecialApp> {
-        let bundle_id = self.bundle.bundle_identifier().unwrap_or("");
-        let special_app = match bundle_id {
-            "com.rileytestut.AltStore" => Some(SpecialApp::AltStore),
-            "com.SideStore.SideStore" => Some(SpecialApp::SideStore),
-            "app.stik.store" => Some(SpecialApp::StikStore),
-            _ => None,
-        };
-        if special_app.is_some() {
-            return special_app;
-        }
-
-        if self
-            .bundle
-            .frameworks()
-            .iter()
-            .any(|f| f.bundle_identifier().unwrap_or("") == "com.SideStore.SideStore")
+        let main = SpecialApp::from_bundle_id(self.bundle.bundle_identifier().unwrap_or(""));
+        if matches!(main, None | Some(SpecialApp::LiveContainer))
+            && self
+                .bundle
+                .frameworks()
+                .iter()
+                .any(|f| f.bundle_identifier() == Some(SpecialApp::SIDESTORE_ID))
         {
             return Some(SpecialApp::SideStoreLc);
         }
-
-        if bundle_id == "com.kdt.livecontainer" {
-            return Some(SpecialApp::LiveContainer);
-        }
-
-        None
+        main
     }
 
     pub fn main_bundle_id(&self) -> Result<String, Report> {
@@ -263,6 +248,12 @@ impl Application {
         };
 
         let supports_key_embedding = special.supports_key_embedding();
+        if cert.machine_id.is_empty()
+            && ((embed_private_key && supports_key_embedding)
+                || (matches!(special, SpecialApp::AltStore) && pairing_file.is_some()))
+        {
+            bail!("A machine ID is required to protect embedded signing or pairing data");
+        }
         if supports_key_embedding && !matches!(special, SpecialApp::StikStore) {
             self.bundle.app_info.insert(
                 "ALTAppGroups".to_string(),
@@ -277,13 +268,14 @@ impl Application {
             }
         }
         if embed_private_key && supports_key_embedding {
-            let target_bundle =
-                match special {
-                    SpecialApp::SideStoreLc => self.bundle.frameworks_mut().iter_mut().find(|fw| {
-                        fw.bundle_identifier().unwrap_or("") == "com.SideStore.SideStore"
-                    }),
-                    _ => Some(&mut self.bundle),
-                };
+            let target_bundle = match special {
+                SpecialApp::SideStoreLc => self
+                    .bundle
+                    .frameworks_mut()
+                    .iter_mut()
+                    .find(|fw| fw.bundle_identifier() == Some(SpecialApp::SIDESTORE_ID)),
+                _ => Some(&mut self.bundle),
+            };
 
             if let Some(target_bundle) = target_bundle {
                 info!("Injecting certificate for {}", special);
@@ -364,6 +356,18 @@ pub enum SpecialApp {
 }
 
 impl SpecialApp {
+    pub const SIDESTORE_ID: &str = "com.SideStore.SideStore";
+
+    pub fn from_bundle_id(id: &str) -> Option<Self> {
+        match id {
+            "com.rileytestut.AltStore" => Some(Self::AltStore),
+            Self::SIDESTORE_ID => Some(Self::SideStore),
+            "app.stik.store" => Some(Self::StikStore),
+            "com.kdt.livecontainer" => Some(Self::LiveContainer),
+            _ => None,
+        }
+    }
+
     pub fn supports_key_embedding(&self) -> bool {
         matches!(
             self,

@@ -35,18 +35,27 @@
 <section id="ipa-install" class="panel">
 <label class="file-label">选择原始 IPA<input id="ipa-file" type="file" accept=".ipa"></label>
 <p id="ipa-file-status" class="file-status" role="status" aria-live="polite">选择 .ipa 文件。</p>
-<details class="session-settings"><summary>浏览器解包选项</summary>
-</details>
+<p class="hint">从关联文件夹选择 IPA 也会导入本地副本。签名时仍需解码程序文件、读取资源并计算哈希。</p>
 <button class="secondary action" id="upload-ipa">导入文件</button>
 <div id="ipa-info" class="details">尚未导入 IPA</div>
 <label>预期签名 Bundle ID<input id="expected-id" type="text" placeholder="原始 Bundle ID.TeamID" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
 <div id="extension-options" hidden>
-<label>扩展处理<select id="extension-mode"><option value="separate">保留扩展，各自注册 App ID</option><option id="extension-mode-shared" value="shared" disabled>保留扩展，共用 1 个 App ID</option><option value="remove">移除扩展，仅签主 App</option></select></label>
-<button class="secondary action" id="check-shared-profile" type="button">检查能否共用 1 个 App ID</button>
-<p id="shared-profile-status" class="hint" role="status">检查当前团队的通配描述文件是否授权此 IPA。</p>
+<label>扩展处理<select id="extension-mode">
+<option value="separate">保留扩展，各自注册 App ID</option>
+<option id="main-profile-option" value="main_profile">使用主描述文件（1 个 App ID，仅新装）</option>
+<option value="custom">选择保留的扩展，各自注册 App ID</option>
+<option value="remove">移除全部扩展，仅签主 App</option>
+</select></label>
+<p id="main-profile-blocker" class="hint" hidden></p>
+<p id="main-profile-hint" class="hint tip warn" hidden>保留扩展，使用主 App 的签名身份，可能共享钥匙串。iOS 可能拒装，扩展也可能无法工作。不会自动改为各自注册。</p>
+<div id="extension-choices" hidden>
+<p class="hint">勾选要保留的扩展。未选中的扩展和相关功能会从安装包移除。</p>
+<div id="extension-list" role="group" aria-label="要保留的扩展"></div>
 </div>
-<p class="hint tip warn">签名可能注册设备、申请证书、App IDs 和 App Group。不会自动吊销证书；不兼容的覆盖安装会停止。</p>
-<details class="session-settings"><summary>自签工具兼容选项</summary><label class="check-row"><input id="embed-private-key" type="checkbox"><span>信任此 IPA，并将含签名私钥的加密 P12 写入 App</span></label></details>
+<p id="extension-summary" class="hint" role="status"></p>
+</div>
+<p class="hint tip warn">优先复用当前团队中与本地私钥匹配的有效证书。不会自动吊销证书。覆盖安装未通过检查时会停止。</p>
+<label id="key-embedding-option" class="check-row" hidden><input id="embed-private-key" type="checkbox" disabled><span>将签名私钥写入目标 App（可选）<small>目标 App 会收到加密的 P12，可用你的证书签名其他 App。仅在确有需要且信任 IPA 来源时勾选。普通安装和续签无需开启。</small></span></label>
 <button class="primary action" id="sign">签名 IPA</button>
 </section>
 <section id="signed" class="panel confirmation" hidden><h3>已签名 · 等待安装</h3><div id="signed-info"></div><p id="install-hint" class="hint tip warn" hidden></p><button class="primary action" id="install">确认安装到设备</button><button class="secondary action" id="discard">丢弃签名产物</button></section>

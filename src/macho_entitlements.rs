@@ -132,7 +132,7 @@ fn read_signature(signature: Region<'_>) -> Result<Dictionary> {
     let table_size = u64::from(word(&header, 8, false)?) * 8;
     let mut xml = None;
     let mut der = None;
-    for entry in signature.read(12, table_size)?.chunks_exact(8) {
+    for entry in signature.read(12, table_size)?.as_chunks::<8>().0 {
         let (slot, magic) = match word(entry, 0, false)? {
             CSSLOT_ENTITLEMENTS => (&mut xml, CSMAGIC_EMBEDDED_ENTITLEMENTS),
             CSSLOT_DER_ENTITLEMENTS => (&mut der, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS),

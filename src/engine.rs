@@ -1,21 +1,22 @@
 //! A single worker owns all account/device mutations. HTTP threads never access credentials.
 use crate::{
     Result,
-    account::{Account, PortalView, Team, TwoFactorView},
+    account::{Account, PortalView, Registration, Team, TwoFactorView},
     device::{self, App, DeviceInfo, Session},
     ipa::{self, ExtensionMode, InstalledApp, IpaInfo},
     managed::{self, ManagedApp},
     profiles::{self, Profile},
-    recovery::{CHECK_PENDING_REFRESH, PendingInstalls, PendingRefresh, RefreshReadback},
+    recovery::{
+        CHECK_PENDING_REFRESH, InstallModes, PendingInstalls, PendingRefresh, RefreshReadback,
+    },
     session_cache,
     storage::{self, Scratch, Storage, Workspace},
-    wildcard,
 };
 use isideload::auth::apple_account::TwoFactorCallbackResponse;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, mpsc},
     time::{Duration, Instant, SystemTime},
 };
@@ -45,12 +46,6 @@ pub struct SignedView {
     pub archive_size: u64,
 }
 
-#[derive(Clone, Serialize)]
-pub struct SharedProfileView {
-    pub available: bool,
-    pub message: String,
-}
-
 #[derive(Serialize)]
 pub struct InstallReadback {
     bundle_id: String,
@@ -70,14 +65,19 @@ struct Inventory {
 }
 
 impl Inventory {
-    fn set_profiles(&mut self, profiles: Vec<Profile>, failed: usize) {
+    fn set_profiles(
+        &mut self,
+        ws: &Workspace,
+        profiles: Vec<Profile>,
+        failed: usize,
+    ) -> Result<()> {
         self.profiles = profiles;
         self.profile_parse_failures = failed;
-        self.managed_apps = self
-            .device
-            .as_ref()
-            .map(|device| managed::apps(&self.apps, &self.profiles, &device.udid))
-            .unwrap_or_default();
+        self.managed_apps.clear();
+        if let Some(device) = &self.device {
+            self.managed_apps = managed::device_apps(ws, &self.apps, &self.profiles, &device.udid)?;
+        }
+        Ok(())
     }
 }
 
@@ -101,7 +101,6 @@ pub struct View {
     pub portal: Option<PortalView>,
     pub otp: Option<TwoFactorView>,
     pub ipa: Option<IpaInfo>,
-    pub shared_profile: Option<SharedProfileView>,
     pub refresh_report: Option<RefreshReport>,
     pub pending_refresh: Option<RefreshReadback>,
     pub pending_installs: Vec<InstallReadback>,
@@ -206,8 +205,9 @@ pub enum Action {
         embed_private_key: bool,
         #[serde(default)]
         extension_mode: ExtensionMode,
+        #[serde(default)]
+        keep_extensions: Option<Vec<String>>,
     },
-    CheckSharedProfile,
     Install {
         id: String,
         confirm: bool,
@@ -250,7 +250,6 @@ impl Command {
                 Action::Inventory { .. } => "inventory",
                 Action::Refresh { .. } => "refresh",
                 Action::Sign { .. } => "sign",
-                Action::CheckSharedProfile => "check_shared_profile",
                 Action::Install { .. } => "install",
                 Action::AcknowledgeInstall { .. } => "acknowledge_install",
                 Action::ImportCertificate { .. } => "import_certificate",
@@ -414,8 +413,7 @@ impl EngineHandle {
 }
 struct ImportedIpa {
     archive: ipa::Archive,
-    _scratch: Scratch,
-    staged: Option<Scratch>,
+    scratch: Scratch,
     info: IpaInfo,
 }
 
@@ -428,23 +426,18 @@ impl ImportedIpa {
         Ok(format!("{}{suffix}", self.info.bundle_id))
     }
 
-    fn stage(&mut self, root: &Path, state: &Mutex<View>) -> Result<PathBuf> {
-        if let Some(staged) = &self.staged {
-            return Ok(self.archive.bundle_path(&staged.0));
-        }
-        let scratch = Scratch::new(root)?;
+    fn stage(&mut self, state: &Mutex<View>, keep: Option<&BTreeSet<PathBuf>>) -> Result<PathBuf> {
         lock(state).message = "正在准备 IPA 签名文件…".into();
         let path = self
             .archive
-            .stage(&scratch.0, |bytes| {
+            .stage(&self.scratch.0, keep, |bytes| {
                 lock(state).message =
-                    format!("正在准备签名文件，已读 {} MiB…", bytes / (1024 * 1024));
+                    format!("正在解码签名文件，已读 {} MiB…", bytes / (1024 * 1024));
             })
             .map_err(|error| format!("准备 IPA 签名文件失败。{error}"))?;
         if ipa::bundle_info(&path)?.bundle_id != self.info.bundle_id {
             return Err("暂存 App 的 Bundle ID 与导入时不一致，请重新导入 IPA".into());
         }
-        self.staged = Some(scratch);
         Ok(path)
     }
 }
@@ -486,12 +479,27 @@ fn cli_batches(
     }
     let deadline = now + Duration::from_secs(48 * 3600);
     let mut ids = Vec::new();
+    let mut skipped = 0;
     for app in inventory.managed_apps.iter().filter(|a| a.team == team) {
         if options.all
             || SystemTime::from(plist::Date::from_xml_format(&app.expiration)?) <= deadline
         {
+            // As in Web's "refresh all", keep other eligible apps independent.
+            // Explicit --app requests must still fail for an incomplete set.
+            if !app.missing_extensions.is_empty() {
+                eprintln!(
+                    "[WARN] 已跳过 {}，缺少可核对的扩展描述文件。{}",
+                    app.id,
+                    app.missing_extensions.join("、")
+                );
+                skipped += 1;
+                continue;
+            }
             ids.push(app.id.clone());
         }
+    }
+    if skipped > 0 && ids.is_empty() {
+        return Err(format!("有 {skipped} 个应用缺少扩展描述文件，本次无法完整续签").into());
     }
     managed::refresh_batches(&inventory.managed_apps, &ids, team)
 }
@@ -524,6 +532,19 @@ pub async fn refresh_cli(root: PathBuf, options: RefreshOptions) -> Result<()> {
         &options,
         SystemTime::now(),
     )?;
+    for app in &lock(&engine.state).inventory.managed_apps {
+        if app.team == team
+            && app.extension_mode.is_none()
+            && app.shared_extensions.is_none()
+            && app.components.len() > 1
+            && batches.iter().any(|batch| batch.app_ids.contains(&app.id))
+        {
+            eprintln!(
+                "[WARN] {} 的扩展按 Bundle ID 前缀推断，可能含历史记录",
+                app.id
+            );
+        }
+    }
     if batches.is_empty() {
         println!("RESULT: NO_REFRESH_NEEDED\n当前已保存团队没有需要续签的应用");
         return Ok(());
@@ -569,7 +590,6 @@ struct Engine {
     export: ExportSlot,
     account: Option<Account>,
     ipa: Option<ImportedIpa>,
-    shared_profile: Option<wildcard::Ready>,
     signed: Option<Signed>,
 }
 impl Engine {
@@ -598,7 +618,6 @@ impl Engine {
             export: Arc::new(Mutex::new(None)),
             account: None,
             ipa: None,
-            shared_profile: None,
             signed: None,
         })
     }
@@ -679,11 +698,9 @@ impl Engine {
     fn invalidate(&mut self) {
         *lock(&self.export) = None;
         self.signed = None;
-        self.shared_profile = None;
         let mut s = lock(&self.state);
         s.p12_export_id = None;
         s.signed = None;
-        s.shared_profile = None;
         s.refresh_report = None;
     }
     async fn run(&mut self, command: Command) -> Result<()> {
@@ -710,15 +727,12 @@ impl Engine {
                 let (archive, info) = ipa::inspect(&path)?;
                 self.ipa = Some(ImportedIpa {
                     archive,
-                    _scratch: scratch,
-                    staged: None,
+                    scratch,
                     info: info.clone(),
                 });
-                self.shared_profile = None;
                 self.signed = None;
                 let mut s = lock(&self.state);
                 s.ipa = Some(info);
-                s.shared_profile = None;
                 s.signed = None;
                 s.message = "IPA 已导入，尚未签名".into();
             }
@@ -832,11 +846,17 @@ impl Engine {
                     confirm,
                     embed_private_key,
                     extension_mode,
+                    keep_extensions,
                 } => {
-                    self.sign(expected_id, confirm, embed_private_key, extension_mode)
-                        .await?
+                    self.sign(
+                        expected_id,
+                        confirm,
+                        embed_private_key,
+                        extension_mode,
+                        keep_extensions,
+                    )
+                    .await?
                 }
-                Action::CheckSharedProfile => self.check_shared_profile().await,
                 Action::Install { id, confirm, retry } => self.install(&id, confirm, retry).await?,
                 Action::AcknowledgeInstall { bundle_id, confirm } => {
                     self.acknowledge_install(&bundle_id, confirm).await?;
@@ -922,7 +942,7 @@ impl Engine {
         lock(&self.state).inventory.device = Some(d.info.clone());
         self.message("设备已连接，读取应用列表…");
         let apps = d
-            .apps()
+            .renewal_apps()
             .await
             .map_err(|e| format!("读取应用列表失败: {e}"))?;
         lock(&self.state).inventory.apps = apps;
@@ -934,7 +954,7 @@ impl Engine {
         let (profiles, failed) = profiles::parse_all(&raw);
         {
             let mut s = lock(&self.state);
-            s.inventory.set_profiles(profiles, failed);
+            s.inventory.set_profiles(&self.ws, profiles, failed)?;
             s.message = "已读取应用和描述文件，关闭只读会话…".into();
         }
         let udid = d.info.udid.clone();
@@ -1085,14 +1105,14 @@ impl Engine {
             return Err("设备已变化，拒绝安装描述文件".into());
         }
         self.refresh_phase("checking", "读取当前应用清单…");
-        let installed = d.apps().await?;
+        let installed = d.renewal_apps().await?;
         self.refresh_phase("checking", "读取当前描述文件并检查证书、权限及有效期…");
         let old_raw = d.raw_profiles().await?;
         let (old, failed) = profiles::parse_all(&old_raw);
         if failed != 0 {
             return Err("存在未解析描述文件，拒绝续签".into());
         }
-        let groups = managed::apps(&installed, &old, udid);
+        let groups = managed::device_apps(&self.ws, &installed, &old, udid)?;
         let (selected, current_ids) = managed::select(&groups, app_ids, team)?;
         if current_ids != ids {
             return Err("应用或关联描述文件已变化，请重新读取列表".into());
@@ -1101,8 +1121,12 @@ impl Engine {
         let mut already_present_ids = BTreeSet::new();
         let now = SystemTime::now();
         for ((id, new), raw) in ids.iter().zip(&parsed).zip(&fresh) {
-            let app = installed.iter().find(|app| &app.id == id);
-            let candidates = managed::renewal_candidates(&old, new, udid, app);
+            let owner = selected
+                .iter()
+                .find(|a| a.components.iter().any(|p| &p.bundle_id == id))
+                .and_then(|a| installed.iter().find(|app| app.id == a.id))
+                .ok_or("无法确认描述文件所属的应用")?;
+            let candidates = managed::renewal_candidates(&old, new, udid, owner);
             let already_present = old_raw.contains(raw);
             profiles::check_renewal(&candidates, new, &active, udid, now, already_present)
                 .map_err(|e| format!("{id} · {e}"))?;
@@ -1182,7 +1206,7 @@ impl Engine {
             let mut s = lock(&self.state);
             s.inventory.device = Some(info);
             s.inventory.apps = installed;
-            s.inventory.set_profiles(profiles, failed);
+            s.inventory.set_profiles(&self.ws, profiles, failed)?;
             s.inventory.complete = inventory_complete;
         }
         if inventory_complete && !to_install.is_empty() {
@@ -1204,67 +1228,13 @@ impl Engine {
             inventory_complete,
         })
     }
-    async fn check_shared_profile(&mut self) {
-        self.shared_profile = None;
-        lock(&self.state).shared_profile = None;
-        let result = tokio::time::timeout(Duration::from_secs(150), self.prepare_shared_profile())
-            .await
-            .unwrap_or_else(|_| Err("检查通配描述文件超时，可继续分别注册".into()));
-        let (available, message) = match result {
-            Ok(ready) => {
-                let message = format!(
-                    "可共用当前团队已有的 1 个 App ID（{}）",
-                    ready.proof.profile_id
-                );
-                self.shared_profile = Some(ready);
-                (true, message)
-            }
-            Err(error) => (false, error.to_string()),
-        };
-        let mut state = lock(&self.state);
-        state.message = message.clone();
-        state.shared_profile = Some(SharedProfileView { available, message });
-    }
-
-    async fn prepare_shared_profile(&mut self) -> Result<wildcard::Ready> {
-        let team = self.account()?.team()?.team_id;
-        let input = self.ipa.as_ref().ok_or("请先导入 IPA")?;
-        if input.info.extensions == 0 {
-            return Err("该 IPA 没有需要共用 App ID 的扩展".into());
-        }
-        let expected = input.signing_id(&team)?;
-        self.message("正在查询当前团队的通配 App ID…");
-        let candidates = self.account()?.wildcard_app_ids(&expected).await?;
-        if candidates.is_empty() {
-            return Err("当前团队没有覆盖主 App 的有效通配 App ID".into());
-        }
-        self.message("正在核对设备身份…");
-        let mut device = Session::open(&self.ws.pairing).await?;
-        let udid = device.info.udid.clone();
-        let installed = InstalledApp::read(&mut device, &expected).await?;
-        device.finish().await?;
-        let input = self.ipa.as_mut().ok_or("请先导入 IPA")?;
-        let staged = input.stage(&self.ws.root, &self.state)?;
-        lock(&self.state).message = "正在核对主 App 和扩展的签名权限…".into();
-        let requirements = wildcard::Requirements::inspect(&staged, &expected)?;
-        let storage = self.signing_storage()?;
-        self.message("正在核对 Apple 通配描述文件和开发证书…");
-        let ready = self
-            .account()?
-            .shared_profile(&storage, candidates, requirements, udid)
-            .await?;
-        if let Some(installed) = installed {
-            installed.check_shared(&ready.proof, &self.ws, &team, &ready.udid)?;
-        }
-        Ok(ready)
-    }
-
     async fn sign(
         &mut self,
         expected_id: String,
         confirm: bool,
         embed_private_key: bool,
         extension_mode: ExtensionMode,
+        keep_extensions: Option<Vec<String>>,
     ) -> Result<()> {
         if !confirm {
             return Err("explicit signing confirmation required".into());
@@ -1274,90 +1244,73 @@ impl Engine {
         if expected_id != input.signing_id(&team)? {
             return Err("confirmed target bundle identifier mismatch".into());
         }
-        if extension_mode == ExtensionMode::Shared {
+        if extension_mode == ExtensionMode::MainProfile {
             if embed_private_key {
-                return Err("共用签名无法同时使用嵌入私钥的兼容选项".into());
+                return Err("使用主描述文件时不能嵌入私钥".into());
             }
-            let ready = self
-                .shared_profile
-                .as_ref()
-                .ok_or("请先检查通配描述文件，或选择分别注册")?;
-            if ready.team != team || ready.expiration <= SystemTime::now() {
-                let message = "通配描述文件已过期或团队已变化，请重新检查资格";
-                self.shared_profile = None;
-                lock(&self.state).shared_profile = Some(SharedProfileView {
-                    available: false,
-                    message: message.into(),
-                });
-                return Err(message.into());
+            if input.info.extensions.is_empty() {
+                return Err("此 IPA 没有扩展，无需使用主描述文件共用签名".into());
             }
         }
-        let shared = self
-            .shared_profile
-            .take()
-            .filter(|_| extension_mode == ExtensionMode::Shared);
+        if embed_private_key && !input.info.supports_key_embedding {
+            return Err("此 IPA 不支持写入签名私钥，请取消勾选后签名".into());
+        }
+        let keep = input
+            .info
+            .selection(extension_mode, keep_extensions.as_deref())?;
         let mut input = self.ipa.take().ok_or("请先导入 IPA")?;
         self.signed = None;
         {
             let mut state = lock(&self.state);
             state.ipa = None;
-            state.shared_profile = None;
             state.signed = None;
             state.message = "正在读取设备和已安装的 App…".into();
         }
         let mut d = Session::open(&self.ws.pairing).await?;
         let info = d.info.clone();
-        if shared.as_ref().is_some_and(|ready| ready.udid != info.udid) {
-            return Err("设备已变化，请在当前设备重新检查通配描述文件".into());
-        }
-        let installed = InstalledApp::read(&mut d, &expected_id).await?;
+        let installed =
+            InstalledApp::read(&mut d, &self.ws, &team, &expected_id, extension_mode).await?;
         d.finish().await?;
-        let staged = input.stage(&self.ws.root, &self.state)?;
-        if extension_mode == ExtensionMode::Remove {
-            self.message("正在从签名暂存包移除扩展…");
-            ipa::remove_extensions(&staged)?;
-            if ipa::bundle_paths(&staged)?.len() != 1 {
-                return Err("IPA 含有其他独立签名的子 App，无法只签主 App".into());
-            }
+        let staged = input.stage(&self.state, keep.as_ref())?;
+        if extension_mode == ExtensionMode::Remove && ipa::bundle_paths(&staged)?.len() != 1 {
+            return Err("IPA 含有其他独立签名的子 App，无法只签主 App".into());
         }
-        if shared.is_none()
-            && let Some(installed) = &installed
-        {
+        if let Some(installed) = &installed {
             installed.preflight(&staged, &team, extension_mode)?;
         }
-        self.message("正在计算 IPA 资源哈希…");
+        self.message("正在解析 App 和扩展权限…");
+        let registration =
+            Registration::prepare(&staged, &expected_id, extension_mode, embed_private_key)?;
+        self.message("正在核对开发证书和本地签名私钥…");
+        let storage = self.signing_storage()?;
+        let identity = self.account()?.signing_identity(&storage, true).await?;
+        if embed_private_key && identity.machine_id.is_empty() {
+            return Err(
+                "证书缺少机器标识，无法写入加密 P12。请取消勾选「将签名私钥写入目标 App」".into(),
+            );
+        }
+        self.message("正在读取并计算 IPA 资源哈希…");
         let resource_hashes = input
             .archive
-            .hash_resources(&staged, |bytes| {
+            .hash_resources(&staged, |bytes, total| {
                 self.message(format!(
-                    "正在核对 IPA 资源，已读 {} MiB…",
-                    bytes / (1024 * 1024)
+                    "正在读取并计算 IPA 资源哈希 {:.1} / {:.1} MiB…",
+                    bytes as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0),
                 ));
             })
             .map_err(|error| format!("读取 IPA 资源失败。{error}"))?;
-        let storage = self.signing_storage()?;
         let view = self.state.clone();
-        let (path, certificate_fingerprint, shared) = if let Some(ready) = shared {
-            self.message("正在重新核对共用签名的开发证书…");
-            let identity = self.account()?.existing_signing_identity(&storage).await?;
-            self.message("正在使用已授权的通配描述文件签名…");
-            let (path, certificate, proof) = ready.sign(identity, &resource_hashes)?;
-            (path, certificate, Some(proof))
-        } else {
-            let (path, certificate) = self
-                .account()?
-                .sign(
-                    storage,
-                    staged,
-                    &info,
-                    embed_private_key,
-                    extension_mode,
-                    &resource_hashes,
-                    move |phase| lock(&view).message = format!("正在{phase}…"),
-                )
-                .await?;
-            (path, certificate, None)
-        };
+        let (path, certificate_fingerprint, plan) = self
+            .account()?
+            .sign(
+                registration,
+                identity,
+                &info,
+                &resource_hashes,
+                move |phase| lock(&view).message = format!("正在{phase}…"),
+            )
+            .await?;
         self.message("正在核对签名后的描述文件和权限…");
         let signed = ipa::verify_signed(
             &path,
@@ -1365,10 +1318,10 @@ impl Engine {
             &info.udid,
             &expected_id,
             &certificate_fingerprint,
-            shared,
+            plan,
         )?;
         if let Some(installed) = installed {
-            signed.check_overwrite(&installed, &self.ws, &info.udid, extension_mode)?;
+            signed.check_overwrite(&installed, extension_mode)?;
         }
         self.message("正在生成 IPA 安装包…");
         let scratch = Scratch::new(&self.ws.root)?;
@@ -1448,13 +1401,19 @@ impl Engine {
         if d.info.udid != signed.udid {
             return Err("device changed; install refused".into());
         }
-        if let Some(installed) = InstalledApp::read(&mut d, &bundle_id).await? {
-            signed.verified.check_overwrite(
-                &installed,
-                &self.ws,
-                &udid,
-                signed.view.extension_mode,
-            )?;
+        let installed = InstalledApp::read(
+            &mut d,
+            &self.ws,
+            &signed.team,
+            &bundle_id,
+            signed.view.extension_mode,
+        )
+        .await?;
+        let new_install = installed.is_none();
+        if let Some(installed) = installed {
+            signed
+                .verified
+                .check_overwrite(&installed, signed.view.extension_mode)?;
         }
         let nonce = storage::random_id()?;
         if let Some(previous_nonce) = previous_staging {
@@ -1469,6 +1428,7 @@ impl Engine {
             .install_ipa(
                 &signed.package,
                 &signed.view.bundle_id,
+                new_install,
                 &nonce,
                 || {
                     requested = true;
@@ -1497,11 +1457,15 @@ impl Engine {
             }
         };
         let cleared = staging_cleared && pending.clear(&self.ws, &udid, &bundle_id).is_ok();
-        let shared_install = signed.verified.shared.is_some();
-        let receipt = match &signed.verified.shared {
-            Some(proof) => proof.save_receipt(&self.ws, &signed.team, &udid, &bundle_id),
-            None => wildcard::clear_receipt(&self.ws, &udid, &bundle_id),
-        };
+        // Only a completed installation followed by a matching device lookup can change renewal scope.
+        let receipt = InstallModes::record(
+            &self.ws,
+            &udid,
+            &apps,
+            &bundle_id,
+            signed.view.extension_mode,
+            &signed.verified,
+        );
         let signed = self.signed.take();
         lock(&self.state).signed = None;
         let profiles = d
@@ -1517,8 +1481,8 @@ impl Engine {
         let mut s = lock(&self.state);
         s.inventory.device = Some(info);
         s.inventory.apps = apps;
-        s.inventory.set_profiles(profiles, failed);
-        s.inventory.complete = complete;
+        let projection = s.inventory.set_profiles(&self.ws, profiles, failed);
+        s.inventory.complete = complete && receipt.is_ok() && projection.is_ok();
         s.set_pending_installs(&pending);
         s.message = if !cleared {
             "安装已确认。请在 iPhone 核对后清理安装暂存。"
@@ -1528,11 +1492,7 @@ impl Engine {
             "安装已确认，但描述文件读取或会话关闭失败；请刷新设备清单"
         }
         .into();
-        if shared_install {
-            s.message
-                .push_str("。通配签名到期时请用通配描述文件重新签装");
-        }
-        if let Err(error) = receipt {
+        if let Err(error) = receipt.and(projection) {
             s.message.push_str(&format!("。{error}"));
         }
         Ok(())
@@ -1601,16 +1561,17 @@ mod tests {
         assert!(!imports[0].exists());
         assert!(imports[1].is_dir());
         engine.account = Some(crate::account::tests::fixture_account(&engine.ws).await);
-        let unavailable = engine
-            .sign(
-                "com.example.app.TEAM".into(),
-                true,
-                false,
-                ExtensionMode::Shared,
-            )
-            .await
-            .unwrap_err();
-        assert!(unavailable.to_string().contains("请先检查通配描述文件"));
+        for (mode, embed, reason) in [
+            (ExtensionMode::MainProfile, false, "没有扩展"),
+            (ExtensionMode::MainProfile, true, "嵌入私钥"),
+            (ExtensionMode::Separate, true, "不支持写入签名私钥"),
+        ] {
+            let err = engine
+                .sign("com.example.app.TEAM".into(), true, embed, mode, None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason));
+        }
         assert!(imports[1].is_dir());
         let error = engine
             .sign(
@@ -1618,6 +1579,7 @@ mod tests {
                 true,
                 false,
                 ExtensionMode::Separate,
+                None,
             )
             .await
             .unwrap_err();
@@ -1637,12 +1599,35 @@ mod tests {
             version: "1".into(),
             team: team.into(),
             expiration: expiry.into(),
+            extension_mode: None,
+            shared_extensions: None,
+            missing_extensions: Vec::new(),
             components: vec![managed::Component {
                 bundle_id: id.into(),
                 expiration: expiry.into(),
                 history_count: 1,
             }],
         }
+    }
+
+    #[test]
+    fn sign_action_accepts_explicit_extension_ids_and_rejects_obsolete_modes() {
+        let mut action =
+            serde_json::json!({"action":"sign", "expected_id":"test.app.T", "confirm":true});
+        assert!(matches!(
+            serde_json::from_value::<Action>(action.clone()).unwrap(),
+            Action::Sign {
+                extension_mode: ExtensionMode::Separate,
+                keep_extensions: None,
+                ..
+            }
+        ));
+        action["extension_mode"] = "shared".into();
+        assert!(serde_json::from_value::<Action>(action.clone()).is_err());
+        action["extension_mode"] = "custom".into();
+        action["keep_extensions"] = serde_json::json!(["test.app.widget"]);
+        assert!(matches!(serde_json::from_value::<Action>(action).unwrap(),
+            Action::Sign { extension_mode: ExtensionMode::Custom, keep_extensions: Some(ids), .. } if ids == ["test.app.widget"]));
     }
 
     #[test]
@@ -1711,6 +1696,21 @@ mod tests {
             assert_eq!(selected.contains("fresh"), includes_fresh);
         }
         assert!(cli_batches(&inventory, "OTHER", &fresh, now).is_err());
+        inventory.managed_apps[0]
+            .missing_extensions
+            .push("example.app0.widget".into());
+        assert!(cli_batches(&inventory, "TEAM", &explicit, now).is_err());
+        for options in [&due, &all] {
+            let batches = cli_batches(&inventory, "TEAM", options, now).unwrap();
+            let ids = batches
+                .into_iter()
+                .flat_map(|b| b.app_ids)
+                .collect::<Vec<_>>();
+            assert!(!ids.contains(&"example.app0".to_owned()));
+            assert!(ids.contains(&"example.app1".to_owned()));
+        }
+        inventory.managed_apps.truncate(1);
+        assert!(cli_batches(&inventory, "TEAM", &due, now).is_err());
         inventory.profile_parse_failures = 1;
         assert!(cli_batches(&inventory, "TEAM", &due, now).is_err());
     }
